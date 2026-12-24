@@ -6,6 +6,9 @@ it, which is what keeps users isolated (M1).
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -14,7 +17,12 @@ import threading
 import time
 from pathlib import Path
 
-DB_PATH = Path(os.environ.get("TWIGGY_DB", Path(__file__).resolve().parent.parent / "twiggy.db"))
+# Serverless hosts give a read-only filesystem except /tmp, so the default differs
+# there. On a host with a persistent disk, TWIGGY_DB points at it explicitly.
+_DEFAULT_DB = "/tmp/twiggy.db" if os.environ.get("VERCEL") else str(
+    Path(__file__).resolve().parent.parent / "twiggy.db"
+)
+DB_PATH = Path(os.environ.get("TWIGGY_DB", _DEFAULT_DB))
 
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
@@ -92,12 +100,51 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
 
 
+# Tokens are self-contained: the profile travels inside a signed payload, so any
+# instance can authenticate a request without having seen the row. On a serverless
+# host that is the difference between working and 401-ing most of the time, because
+# /tmp is per-instance and the load balancer sends requests to several of them.
+_TOKEN_SECRET = os.environ.get("TWIGGY_TOKEN_SECRET", "twiggy-dev-secret-change-me").encode()
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def sign_token(user_id: str, profile: dict) -> str:
+    payload = _b64(json.dumps({"sub": user_id, "p": profile, "iat": int(time.time())},
+                              separators=(",", ":")).encode())
+    sig = _b64(hmac.new(_TOKEN_SECRET, payload.encode(), hashlib.sha256).digest())
+    return f"tw1.{payload}.{sig}"
+
+
+def read_token(token: str) -> dict | None:
+    if not token or not token.startswith("tw1."):
+        return None
+    try:
+        _, payload, sig = token.split(".", 2)
+    except ValueError:
+        return None
+    expected = _b64(hmac.new(_TOKEN_SECRET, payload.encode(), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        return json.loads(_unb64(payload))
+    except Exception:
+        return None
+
+
 def create_user(*, email: str | None = None, password_hash: str | None = None, name: str | None = None,
                 city: str | None = None, address: str | None = None, lat: float | None = None,
                 lng: float | None = None, diet: str = "veg", allergens: list[str] | None = None,
                 budget: int = 500) -> dict:
     user_id = new_id("u")
-    token = "tw_" + secrets.token_urlsafe(24)
+    token = sign_token(user_id, {"diet": diet, "allergens": allergens or [], "city": city,
+                                 "budget": budget, "address": address})
     with _lock:
         c = conn()
         c.execute(
@@ -113,6 +160,25 @@ def create_user(*, email: str | None = None, password_hash: str | None = None, n
 def get_user_by_token(token: str) -> dict | None:
     with _lock:
         row = conn().execute("SELECT * FROM users WHERE token = ?", (token,)).fetchone()
+    if row:
+        return _user_row(row)
+    # Not on this instance: rebuild the row from the signed token so the request can
+    # still be served. The profile is inside the token, so nothing is invented.
+    claims = read_token(token)
+    if not claims:
+        return None
+    profile = claims.get("p") or {}
+    with _lock:
+        c = conn()
+        c.execute(
+            "INSERT OR IGNORE INTO users (id,email,password_hash,token,name,city,address,lat,lng,diet,allergens,budget,created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (claims["sub"], None, None, token, "Eval User", profile.get("city"),
+             profile.get("address"), None, None, profile.get("diet", "veg"),
+             json.dumps(profile.get("allergens") or []), profile.get("budget", 500), time.time()),
+        )
+        c.commit()
+        row = c.execute("SELECT * FROM users WHERE token = ?", (token,)).fetchone()
     return _user_row(row) if row else None
 
 
