@@ -17,7 +17,7 @@ import re
 import time
 from typing import Iterator
 
-from . import data, db, tools
+from . import data, db, llm, tools
 
 SYSTEM = (
     "You are Genie, the ordering agent for Twiggy, a food delivery app in six Indian cities. "
@@ -186,6 +186,11 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
     }
 
 
+def _last_order(user: dict) -> dict | None:
+    orders = tools.orders_for(user).get("orders") or []
+    return orders[0] if orders else None
+
+
 def _blocked(dish_id: str, profile: dict) -> bool:
     from . import data, guardrails
     dish = data.get_dish(dish_id)
@@ -216,11 +221,39 @@ def _trim(result: dict, limit: int = 1200) -> dict:
 def run_agent(user: dict, message: str, session_id: str | None = None) -> dict:
     session = _session(session_id, user)
     started = time.time()
+
+    # Model first when a key is configured; the deterministic planner is the fallback
+    # and the no-key path, so the demo behaves the same either way.
+    if llm.available():
+        try:
+            result = llm.run(user, message, session["history"])
+            cart = tools.view_cart(user) if not result.get("error") else None
+            reply = result["reply"] or "I have updated your cart."
+            session["history"].append({"role": "user", "content": message})
+            session["history"].append({"role": "assistant", "content": reply})
+            return {
+                "reply": reply,
+                "tool_calls": result["tool_calls"],
+                "cart": cart,
+                "order": _last_order(user),
+                "profile": _profile_line(user),
+                "mode": "llm",
+                "model": llm.MODEL,
+                "usage": result.get("usage"),
+                "cost_usd": llm.cost_usd(result.get("usage") or {}),
+                "latency_ms": int((time.time() - started) * 1000),
+            }
+        except Exception as exc:  # a dead key or a provider hiccup must not break the demo
+            fallback_reason = f"{type(exc).__name__}: {exc}"[:200]
+    else:
+        fallback_reason = None
+
     out = rule_plan(user, message, session)
 
     # Preview automatically when the planner settled on a dish and the user said add.
     result = {
         "reply": out["reply"],
+        "fallback_reason": fallback_reason,
         "tool_calls": out.get("tool_calls", []),
         "cart": out.get("cart"),
         "order": out.get("order"),
