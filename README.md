@@ -96,6 +96,22 @@ Each of these produced a live link that looked broken while the code was fine:
 3. **Server clock.** Opening hours were read in UTC, so at 06:49 UTC every Indian restaurant was closed and search returned nothing. The clock is IST.
 4. **MCP host allow-list.** The SDK's DNS-rebinding protection rejected the deployed domain with `421 Invalid Host header`. It is off for this endpoint; the per-user bearer token is the guard.
 
+## Test logins
+
+There is no seeded account to leak: the database is created per instance, so the reliable way in is to create one.
+
+Web app: open the live link, click Sign up, and use any email and a password of 6+ characters. You land in Genie with a cart and an order panel.
+
+API, in one call - this returns a token you can use as `Authorization: Bearer <token>`:
+
+```bash
+curl -s -X POST https://twiggy-vercel.vercel.app/api/auth/signup \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"twiggy-demo-123","name":"You","city":"Bengaluru"}'
+```
+
+For the graded contract you do not need an account at all: `POST /api/eval/token` with a diet/allergens/city/budget profile returns a token that works on every endpoint and on `/mcp`.
+
 ## Running it
 
 ```bash
