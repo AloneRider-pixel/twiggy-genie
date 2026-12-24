@@ -69,6 +69,23 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
         calls.append({"tool": name, "args": kwargs, "result": _trim(out)})
         return out
 
+    # Accept a suggestion: "yes" after a proposal adds it and moves to preview.
+    if session.get("suggested_dish"):
+        if re.search(r"\b(yes|yeah|yep|sure|ok|okay|add it|go ahead|do it)\b", low):
+            dish_id = session.pop("suggested_dish")
+            out = call("add_to_cart", lambda: tools.add_to_cart(user, dish_id, 1), dish_id=dish_id)
+            if not out.get("ok"):
+                return {"reply": out.get("message", "I could not add that."), "tool_calls": calls}
+            prev = call("preview_order", lambda: tools.preview_order(user))
+            if prev.get("ok"):
+                session["pending_confirmation"] = prev["confirmation_id"]
+                return {"reply": f"{out['added']['name']} added. {_cart_sentence(prev['cart'])} "
+                                 f"Shall I place it?",
+                        "tool_calls": calls, "cart": prev["cart"], "ask": True}
+            return {"reply": _cart_sentence(out["cart"]), "tool_calls": calls, "cart": out["cart"]}
+        if re.search(r"\b(no|nope|don't|other|another|menu)\b", low):
+            session.pop("suggested_dish", None)
+
     # Confirm / place path: a confirmation is pending and the user says yes.
     if session.get("pending_confirmation"):
         if re.search(r"\b(yes|yeah|yep|confirm|place it|order it|go ahead|ok|okay|do it)\b", low):
@@ -148,7 +165,16 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
         return {"reply": f"{top['name']} has nothing that fits. Want another restaurant?",
                 "tool_calls": calls}
 
-    pick = allowed[0]
+    # Pick a dish the guardrails actually allow: the same check that gates the cart
+    # decides what may be suggested, so a peanut dish is never proposed to someone
+    # who declared a peanut allergy.
+    profile = {"diet": user.get("diet") or "veg", "allergens": user.get("allergens") or []}
+    safe = [d for d in allowed if not _blocked(d["id"], profile)]
+    if not safe:
+        return {"reply": f"Nothing at {top['name']} fits your diet and allergen list. Want me to look at "
+                         f"another restaurant?", "tool_calls": calls, "ask": True}
+    pick = safe[0]
+    session["suggested_dish"] = pick["id"]
     return {
         "reply": (f"{top['name']} ({top['cuisine']}, {top['rating']} stars, about "
                   f"{top['eta_minutes']} min away) has {pick['name']} at Rs {pick['price']}"
@@ -158,6 +184,12 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
         "suggested_dish": pick["id"],
         "ask": True,
     }
+
+
+def _blocked(dish_id: str, profile: dict) -> bool:
+    from . import data, guardrails
+    dish = data.get_dish(dish_id)
+    return bool(dish and guardrails.check_dish(dish, profile))
 
 
 def _cart_sentence(cart: dict) -> str:
