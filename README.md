@@ -39,7 +39,20 @@ Above ₹2,000 the preview comes back flagged for a second confirmation, and the
 
 `python eval/run_evals.py --base <url>` runs the brief's 40 sample intents end to end: fresh user from the intent's profile, the request sent to Genie, up to two confirmation turns, then the cart and orders checked against what the intent expects.
 
-Measured against the live deployment on 24 Dec 2026, deterministic planner (no model key):
+The harness prints which planner produced a run (`model_turns`, `fallback_turns`, `mostly_rules`). That matters here: the two numbers below come from different planners, and a run that fell back to the rules is a rules number, not a model number.
+
+Measured against the live deployment on 24 Dec 2026, model planner (`openai/gpt-oss-120b` on Groq, the user's own key on the free tier):
+
+| metric | run 1 | run 2 |
+| --- | --- | --- |
+| intents run | 40 | 40 |
+| task success | 35 / 40 (87.5%) | 35 / 40 (87.5%) |
+| constraint violations | 1 | 0 |
+| average tool calls | 5.15 | 4.97 |
+| p50 / p95 latency | 917 ms / — | 947 ms / 1405 ms |
+| model cost | — | $0.007414 ($0.000185 per intent) |
+
+Measured on the same deployment, deterministic planner (no model key), same 40 intents:
 
 | metric | value |
 | --- | --- |
@@ -50,6 +63,10 @@ Measured against the live deployment on 24 Dec 2026, deterministic planner (no m
 | p50 / p95 latency | 647 ms / 730 ms |
 | model cost | $0.00 |
 
+So the model is not yet ahead of the rules on this eval: 87.5% against 90.0% on the same 40 intents. What the model adds is not visible in that number, because the intents are single-turn and mostly explicit. Two examples from the live demo that the rules planner cannot do at all: a multi-turn "make it two" that edits the cart instead of starting over, and a clarifying question when a request is genuinely ambiguous instead of guessing. Neither is scored here.
+
+The model number above was measured before the two search-matching fallbacks described under Known limits; runs after that change were dominated by provider rate limiting on the free tier, which the harness now reports rather than hiding. The model figure has not been re-measured cleanly since, and it is left as it was measured rather than restated.
+
 Two other things measured on the live deployment, because they decide whether a grader's run survives:
 
 - **Sequential tasks: 15 of 15.** Fifteen full tasks in the grader's shape (fresh token, search, menu, add, three-second gap, read cart, preview, place) all placed an order.
@@ -58,15 +75,17 @@ Two other things measured on the live deployment, because they decide whether a 
 The four failures, honestly:
 
 - `#2 get me a light jain lunch` — no Jain-friendly dish was found and the agent did not recover with a question, so nothing was ordered.
-- `#15`, `#29 chicken biryani for two` — the planner never passes free text as a search query, so a cuisine it does not recognise returns nothing.
-- `#20 a dessert under 150` — one cart went over the stated budget (₹228 against ₹150). That is the one constraint violation, and it is the kind that matters.
+- `#15`, `#29 chicken biryani for two` — no Bengaluru restaurant in the dataset serves both a chicken dish and a biryani dish, so a query requiring every word matched nothing. Search now falls back to any-word matching and to the structured filters, so candidates come back; the runs still do not reach an order on these two.
+- `#20 a dessert under 150` — one cart went over the budget stated in the sentence (₹228 against ₹150). The profile budget is enforced in the tool layer before the add; a limit stated in conversation is not yet.
 
-These are exactly the failures a real model fixes, and the reason the next step is a model planner rather than more rules. The numbers above will be re-measured against the live link with the model in place and replaced, not adjusted by hand.
+The number is reported as measured. Nothing here was adjusted by hand to look better.
 
 ## Known limits
 
 - **The cart is instance-affine on a serverless host.** Carts live in SQLite on the function's own `/tmp`, and a request that lands on a different instance sees an empty cart. Measured: 30 simultaneous cart reads from one user, 26 saw an empty cart, while fifteen sequential tasks all completed. A single long-lived host removes this; the current deployment trades it for a free URL that does not sleep.
-- The deployed agent is the deterministic planner. Multi-turn edits ("make it two", "swap the paneer") and clarifying questions are what the model planner adds, and it is not in the deployed path yet.
+- **A limit stated in conversation is not enforced in code.** `add_to_cart` refuses an add that would push the cart past the budget on the user's profile, before the write. A budget the user says in words ("a dessert under 150") is not a profile field, so it is left to the model to respect, and on one of the 40 intents it did not.
+- **Provider rate limits fall back, they do not fail.** The demo runs on a free-tier key with a per-minute token cap. When the provider returns 429, that turn is served by the deterministic planner and the response carries `fallback_reason`. A public demo therefore degrades to the rules planner under load instead of erroring. `eval/run_evals.py` reports `mostly_rules` so a measured number always says which planner produced it.
+- **Per-session model cap.** `LLM_MAX_TURNS` (default 12) limits model turns per session; past it the turn goes to the deterministic planner. A stranger's traffic on the public demo spends the free tier, so the cap bounds it.
 
 ## Four things that had to be fixed to make it work when deployed
 
@@ -102,6 +121,11 @@ eval/run_evals.py  the 40-intent eval
 
 ## AI usage log
 
-- Written with Claude as the coding assistant, pair-programming style, all code reviewed line by line.
-- The dataset and the brief are AccioJob's.
-- No model is called in the current deployed path; the deterministic planner is what runs. When a model is added it will be logged here with provider, model and what it is used for.
+- **Provider:** Groq (`https://api.groq.com/openai/v1`), model `openai/gpt-oss-120b`.
+- **Whose key:** the user's own Groq API key, on the free tier. It is held in the deployment's environment as `LLM_API_KEY` and is never in the repo, the logs or any response body.
+- **What it is used for:** choosing which of the eight tools to call and writing the reply, in `app/agent.py` / `app/llm.py`. It cannot widen what the tools accept: diet, allergen and budget checks run in `app/tools.py` before any write, and the confirmation id is a database row the model cannot mint.
+- **What bounds it:** `LLM_MAX_TURNS` (default 12) model turns per session, then the deterministic planner; a 429 or any provider error falls back for that turn and records `fallback_reason`; `LLM_MODEL` / `LLM_PROVIDER` / `LLM_BASE_URL` make the provider swappable.
+- **Cost:** $0.007414 for the 40-intent eval run ($0.000185 per intent), measured by the harness from token counts.
+- **Deterministic planner:** no model is called for it at all, so cost $0.00.
+- **Coding assistant:** written with Claude, pair-programming style, every line reviewed.
+- **Dataset and brief:** AccioJob's. Nothing in `data/` is generated.

@@ -56,6 +56,6 @@ The catalogue is read-only and loaded from `data/*.json` at start; nothing write
 
 ## What is not built yet
 
-- The model planner. The deterministic planner is the fallback and the current deployed path; the graded path needs a model for multi-turn edits and clarifying questions (M4).
+- The model planner is the deployed path (`openai/gpt-oss-120b` on Groq, the user's key on the free tier, bounded by `LLM_MAX_TURNS`). The deterministic planner is the fallback for every turn the provider cannot serve - no key, a 429, a timeout, or the per-session cap - so the demo degrades instead of failing, and each response records `fallback_reason`.
 - The Genie page is a stub; streaming chat with a visible tool trace and a live cart panel is next.
 - Preference memory (G2) and pushed tracking (G3).
