@@ -10,7 +10,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -28,6 +28,10 @@ CITY_CENTRES = {
 }
 
 AVG_SPEED_KM_PER_MIN = 0.45  # ~27 km/h city traffic
+
+# Twiggy is an Indian service, so opening hours are local to India regardless of
+# where the server runs. Without this a UTC host reads 06:49 as "closed" at lunch.
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 @dataclass(frozen=True)
@@ -110,7 +114,7 @@ def is_open_now(restaurant: Restaurant, at: datetime | None = None) -> bool:
     """A restaurant is open when the flag is true and the clock is inside its hours."""
     if not restaurant.is_open:
         return False
-    now = (at or datetime.now()).time()
+    now = (at or datetime.now(IST)).time()
     try:
         start_s, end_s = restaurant.open_hours.split("-")
         start = time(*[int(x) for x in start_s.split(":")])
