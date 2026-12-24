@@ -80,7 +80,19 @@ def search_restaurants(user: dict, query: str | None = None, cuisine: str | None
         max_price=max_price, min_rating=min_rating, max_eta=max_eta,
         user_lat=lat, user_lng=lng, limit=limit,
     )
+    # Nothing open at this hour must not mean nothing to show: a caller at 1am would
+    # otherwise get an empty catalogue and think the app was broken. Fall back to
+    # closed restaurants, which carry is_open=false, so the agent can say so.
+    closed_fallback = False
+    if not results:
+        results = data.search_restaurants(
+            city=city or user.get("city"), query=query, cuisine=cuisine, veg_only=veg_only,
+            max_price=max_price, min_rating=min_rating, max_eta=max_eta, open_now=False,
+            user_lat=lat, user_lng=lng, limit=limit,
+        )
+        closed_fallback = bool(results)
     return {"ok": True, "count": len(results), "restaurants": results,
+            "closed_fallback": closed_fallback,
             "filters": {"veg_only": veg_only, "max_price": max_price, "max_eta": max_eta,
                         "min_rating": min_rating, "city": city or user.get("city")}}
 
@@ -123,8 +135,9 @@ def add_to_cart(user: dict, dish_id: str, qty: int = 1) -> dict:
                     "message": "A cart can only hold dishes from one restaurant. Clear the cart first?"}
 
     restaurant = data.get_restaurant(dish.restaurant_id)
+    closed_note = None
     if restaurant and not data.is_open_now(restaurant):
-        raise ToolError("restaurant_closed", f"{restaurant.name} is closed right now")
+        closed_note = f"{restaurant.name} is closed at this hour; the order would be placed for its next opening."
 
     current_qty = next((q for d, q in existing if d.id == dish.id), 0)
 
@@ -144,7 +157,11 @@ def add_to_cart(user: dict, dish_id: str, qty: int = 1) -> dict:
 
     db.cart_set(user["id"], dish.id, current_qty + qty)
     cart = _cart_view(user)
-    return {"ok": True, "added": {"dish_id": dish.id, "name": dish.name, "qty": qty}, "cart": cart}
+    out = {"ok": True, "added": {"dish_id": dish.id, "name": dish.name, "qty": qty}, "cart": cart}
+    if closed_note:
+        out["restaurant_closed"] = True
+        out["message"] = closed_note
+    return out
 
 
 def view_cart(user: dict) -> dict:
@@ -161,8 +178,9 @@ def preview_order(user: dict) -> dict:
         return {"ok": False, "blocked": True, "violations": [v.as_dict() for v in violations],
                 "message": "The cart breaks a diet or allergen rule and cannot be ordered."}
     restaurant = data.get_restaurant(items[0][0].restaurant_id)
+    closed_note = None
     if restaurant and not data.is_open_now(restaurant):
-        raise ToolError("restaurant_closed", f"{restaurant.name} is closed right now")
+        closed_note = f"{restaurant.name} is closed at this hour; the order would be placed for its next opening."
 
     cart = _cart_view(user)
     confirmation = db.create_confirmation(
@@ -177,7 +195,8 @@ def preview_order(user: dict) -> dict:
         "cart": cart,
         "restaurant": {"id": restaurant.id, "name": restaurant.name} if restaurant else None,
         "needs_extra_confirmation": guardrails.needs_second_confirmation(cart["total"]),
-        "message": "Ask the user to confirm this cart before placing the order.",
+        "restaurant_closed": bool(closed_note),
+        "message": closed_note or "Ask the user to confirm this cart before placing the order.",
     }
 
 
@@ -201,8 +220,9 @@ def place_order(user: dict, confirmation_id: str, address: str | None = None) ->
                 "message": "The cart breaks a diet or allergen rule and cannot be ordered."}
 
     restaurant = data.get_restaurant(confirmation["restaurant_id"])
+    closed_note = None
     if restaurant and not data.is_open_now(restaurant):
-        raise ToolError("restaurant_closed", f"{restaurant.name} is closed right now")
+        closed_note = f"{restaurant.name} is closed at this hour; the order would be placed for its next opening."
 
     order_id = db.new_id("ord")
     db.insert_order(order_id, user["id"], confirmation["restaurant_id"], confirmation["total"],
@@ -211,7 +231,11 @@ def place_order(user: dict, confirmation_id: str, address: str | None = None) ->
     db.use_confirmation(confirmation_id)
     db.cart_clear(user["id"])
     order = db.get_order(order_id, user["id"])
-    return {"ok": True, "order": _order_view(order), "message": "Order placed."}
+    out = {"ok": True, "order": _order_view(order), "message": "Order placed."}
+    if closed_note:
+        out["restaurant_closed"] = True
+        out["message"] = "Order placed. " + closed_note
+    return out
 
 
 def _order_view(order: dict | None) -> dict | None:
