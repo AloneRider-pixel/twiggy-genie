@@ -1,2 +1,85 @@
-<!doctype html><html><head><meta charset="utf-8"><title>Twiggy Genie</title></head>
-<body><h1>Twiggy Genie</h1><p>Genie UI coming up. API is live at /api/health.</p></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Twiggy Genie</title>
+<meta name="description" content="Genie orders food for Twiggy through the same MCP tools any AI assistant uses." />
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot"></span>
+    <div>
+      <h1>Twiggy <span>Genie</span></h1>
+      <p>Order food in a sentence. Genie uses the same eight MCP tools an external assistant would, and shows every call it makes.</p>
+    </div>
+  </div>
+  <div class="links">
+    <a href="https://github.com/AloneRider-pixel/twiggy-genie" target="_blank" rel="noreferrer">Source</a>
+    <a href="/api/health" target="_blank" rel="noreferrer">API</a>
+    <span class="pill" id="mode-pill">ready</span>
+  </div>
+</header>
+
+<main>
+  <section class="chatpane">
+    <div id="setup" class="setup">
+      <h2>Start a demo profile</h2>
+      <p class="muted">Genie needs a profile so the guardrails have something to guard. This creates a throwaway user with the profile you pick.</p>
+      <div class="grid">
+        <label>Diet
+          <select id="diet">
+            <option value="veg">veg</option>
+            <option value="jain">jain</option>
+            <option value="eggetarian">eggetarian</option>
+            <option value="nonveg">nonveg</option>
+          </select>
+        </label>
+        <label>Allergens
+          <input id="allergens" placeholder="peanut, shellfish" />
+        </label>
+        <label>City
+          <select id="city">
+            <option>Bengaluru</option><option>Mumbai</option><option>Delhi</option>
+            <option>Hyderabad</option><option>Chennai</option><option>Pune</option>
+          </select>
+        </label>
+        <label>Budget (Rs)
+          <input id="budget" type="number" value="500" min="50" step="50" />
+        </label>
+      </div>
+      <button id="start">Start</button>
+    </div>
+
+    <div id="log" class="log" hidden></div>
+    <div id="chips" class="chips" hidden></div>
+    <form id="composer" hidden>
+      <input id="input" autocomplete="off" placeholder="e.g. something spicy under 300, no peanuts" />
+      <button type="submit" id="send">Send</button>
+    </form>
+  </section>
+
+  <aside class="side">
+    <section class="panel">
+      <h2>Cart</h2>
+      <div id="cart" class="cart empty">Nothing yet.</div>
+    </section>
+    <section class="panel">
+      <h2>Tool calls</h2>
+      <div id="trace" class="trace empty">Genie has not called a tool yet.</div>
+    </section>
+    <section class="panel">
+      <h2>Order</h2>
+      <div id="order" class="order empty">No order yet.</div>
+    </section>
+  </aside>
+</main>
+
+<footer>
+  <span>Demo data from the India AI Open brief: 120 restaurants, 3,000 dishes, six cities.</span>
+</footer>
+<script src="/static/genie.js"></script>
+</body>
+</html>
