@@ -127,6 +127,21 @@ def add_to_cart(user: dict, dish_id: str, qty: int = 1) -> dict:
         raise ToolError("restaurant_closed", f"{restaurant.name} is closed right now")
 
     current_qty = next((q for d, q in existing if d.id == dish.id), 0)
+
+    # Budget, checked BEFORE the write (not after). The cart total is the sum of
+    # the lines, so it is knowable here: refusing the add keeps the promise the
+    # user set instead of reporting a breach once the food is already in the cart.
+    budget = user.get("budget") or 0
+    if budget:
+        subtotal = sum(d.price * q for d, q in existing) + dish.price * qty
+        if subtotal > budget:
+            remaining = max(budget - sum(d.price * q for d, q in existing), 0)
+            return {"ok": False, "blocked": True,
+                    "violation": {"code": "over_budget",
+                                  "detail": f"{dish.name} at {dish.price} for {qty} would make the cart {subtotal}, over the {budget} budget."},
+                    "budget": budget, "remaining_budget": remaining,
+                    "message": f"That would put the cart at {subtotal}, over your {budget} budget. You have {remaining} left - want something cheaper?"}
+
     db.cart_set(user["id"], dish.id, current_qty + qty)
     cart = _cart_view(user)
     return {"ok": True, "added": {"dish_id": dish.id, "name": dish.name, "qty": qty}, "cart": cart}

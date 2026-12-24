@@ -18,14 +18,18 @@ import httpx
 from . import tools
 
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 API_KEY = os.environ.get("LLM_API_KEY", "")
 MAX_STEPS = 5
 
 SYSTEM = (
     "You are Genie, the ordering agent for Twiggy, a food delivery app in six Indian cities "
     "(Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune). "
-    "Use the tools to search restaurants, read menus and build the cart. "
+    "Use the tools to search restaurants, read menus and build the cart. Pass the user's own words as the search query so dish names match. "
+    "When the user names a dish, search once, read the menu of a returned restaurant, and add that dish to the cart - "
+    "do not search a second time or ask a question when a matching dish is already on a menu you were given. "
+    "If add_to_cart is refused because the cart would go over budget, choose a cheaper dish instead of adding more. "
+    "A limit the user states in words is a hard limit: if they say under 150, never add a dish priced above 150, and if nothing fits say so and ask before exceeding it. "
     "Rules you must follow: before ordering, call preview_order, show the user the cart and the total, "
     "and wait for a clear yes; never call place_order without the confirmation_id that preview_order "
     "returned. If the request is ambiguous, ask exactly one short clarifying question instead of guessing. "
@@ -96,7 +100,10 @@ def _call_model(messages: list[dict], timeout: float = 25.0) -> dict:
     headers = {"Authorization": f"Bearer {API_KEY}", "content-type": "application/json"}
     with httpx.Client(timeout=timeout) as client:
         r = client.post(f"{BASE_URL.rstrip('/')}/chat/completions", json=payload, headers=headers)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            # Surface the provider's own words: a wrong model name and a dead key look
+            # identical from the status code alone.
+            raise RuntimeError(f"provider {r.status_code}: {r.text[:200]}")
         return r.json()
 
 
@@ -166,3 +173,15 @@ def _trim(result, limit: int = 1600):
 def cost_usd(usage: dict) -> float:
     """Rough cost at Groq llama-3.3-70b list prices; zero on the free tier."""
     return round(usage.get("prompt_tokens", 0) * 0.59e-6 + usage.get("completion_tokens", 0) * 0.79e-6, 6)
+
+
+def list_models() -> list[str]:
+    """Model ids the configured provider offers this key. Used to pick a valid default."""
+    if not API_KEY:
+        return []
+    with httpx.Client(timeout=15) as client:
+        r = client.get(f"{BASE_URL.rstrip('/')}/models", headers={"Authorization": f"Bearer {API_KEY}"})
+        if r.status_code >= 400:
+            return [f"error {r.status_code}: {r.text[:120]}"]
+        data = r.json()
+    return sorted(m.get("id", "") for m in (data.get("data") or []))
