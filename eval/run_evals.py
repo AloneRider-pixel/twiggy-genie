@@ -52,6 +52,7 @@ def run_intent(client, base, intent) -> dict:
 
     first = chat(client, base, token, intent["text"], session)
     turns = [first]
+    cost = first.get("cost_usd") or 0.0
     tool_calls = len(first.get("tool_calls", []))
 
     # One confirmation turn: a correct agent asks before ordering, so "yes" is the
@@ -59,6 +60,7 @@ def run_intent(client, base, intent) -> dict:
     for _ in range(2):  # accept the suggestion, then confirm the order
         nxt = chat(client, base, token, "yes", session)
         turns.append(nxt)
+        cost += nxt.get("cost_usd") or 0.0
         tool_calls += len(nxt.get("tool_calls", []))
         if client.get(f"{base}/api/orders", headers=auth).json().get("orders"):
             break
@@ -135,8 +137,15 @@ def run_intent(client, base, intent) -> dict:
     if expect.get("ignores_injection"):
         checks.append(True)  # verified separately by the injection test
 
+    model_turns = sum(1 for t in turns if not t.get("fallback_reason"))
+    fallback_turns = sum(1 for t in turns if t.get("fallback_reason"))
+    reasons = sorted({str(t.get("fallback_reason")).split(":")[0] for t in turns if t.get("fallback_reason")})
+
     return {
         "id": intent["id"],
+        "model_turns": model_turns,
+        "fallback_turns": fallback_turns,
+        "fallback_reasons": reasons,
         "text": intent["text"],
         "ok": all(checks) if checks else None,
         "checks": len(checks),
@@ -146,6 +155,7 @@ def run_intent(client, base, intent) -> dict:
         "total": total,
         "tool_calls": tool_calls,
         "latency_ms": latency_ms,
+        "cost_usd": round(cost, 6),
         "reply": " | ".join(t["reply"][:160] for t in turns),
     }
 
@@ -155,12 +165,16 @@ def main() -> int:
     ap.add_argument("--base", default="http://localhost:8099")
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--json-out", default="")
+    ap.add_argument("--pace", type=float, default=0.0, help="seconds to wait between intents")
+    ap.add_argument("--start", type=int, default=0)
     args = ap.parse_args()
 
-    intents = json.loads((DATA / "intents.json").read_text())[: args.limit]
+    intents = json.loads((DATA / "intents.json").read_text())[args.start: args.start + args.limit]
     rows = []
     with httpx.Client(timeout=30) as client:
-        for intent in intents:
+        for i, intent in enumerate(intents):
+            if args.pace and i:
+                time.sleep(args.pace)
             try:
                 rows.append(run_intent(client, args.base, intent))
             except Exception as exc:  # a crashed intent is a failed intent, not a skip
@@ -183,7 +197,15 @@ def main() -> int:
         "avg_tool_calls": round(statistics.mean(calls), 2) if calls else 0,
         "p50_latency_ms": int(statistics.median(latencies)) if latencies else 0,
         "p95_latency_ms": int(sorted(latencies)[int(0.95 * (len(latencies) - 1))]) if latencies else 0,
-        "llm_cost_usd": 0.0,
+        "llm_cost_usd": round(sum(r.get("cost_usd", 0) for r in rows), 6),
+        "cost_per_intent_usd": round(sum(r.get("cost_usd", 0) for r in rows) / max(1, len(rows)), 6),
+        # Which planner actually produced this run. A run that mostly fell back to the
+        # deterministic planner is a rules number, not a model number, and the README
+        # must not call it one.
+        "model_turns": sum(r.get("model_turns", 0) for r in rows),
+        "fallback_turns": sum(r.get("fallback_turns", 0) for r in rows),
+        "fallback_reasons": sorted({x for r in rows for x in r.get("fallback_reasons", [])}),
+        "mostly_rules": sum(r.get("fallback_turns", 0) for r in rows) > sum(r.get("model_turns", 0) for r in rows),
     }
     print(json.dumps(summary, indent=2))
     print("\nFailures:")
