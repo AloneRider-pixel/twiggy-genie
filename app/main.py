@@ -25,7 +25,19 @@ from .mcp_server import build_server, current_user
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
 mcp_server = build_server()
-mcp_app = mcp_server.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True)
+
+# The MCP SDK refuses requests whose Host header it does not recognise, which is the
+# right default for a local stdio server and the wrong one for a deployed endpoint:
+# the host is whatever domain the app is served on. Auth here is the per-user bearer
+# token, checked before any MCP handling, so host allow-listing adds nothing.
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
+
+mcp_app = mcp_server.streamable_http_app(
+    streamable_http_path="/",
+    stateless_http=True,
+    json_response=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
 
 
 @asynccontextmanager
@@ -313,3 +325,27 @@ if STATIC.exists():
     @app.get("/")
     def index():
         return FileResponse(STATIC / "index.html")
+
+
+class PathRestore:
+    """Vercel rewrites every request to the single function, and since the 2026 change
+    the framework sees the rewritten path rather than the original one. The rewrite
+    passes the original path through as __path, and this puts it back before routing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            from urllib.parse import parse_qs, urlencode
+            qs = scope.get("query_string", b"").decode()
+            if "__path" in qs:
+                params = parse_qs(qs, keep_blank_values=True)
+                original = params.pop("__path")[0]
+                scope["path"] = original
+                scope["raw_path"] = original.encode()
+                scope["query_string"] = urlencode(params, doseq=True).encode()
+        await self.app(scope, receive, send)
+
+
+app = PathRestore(app)
