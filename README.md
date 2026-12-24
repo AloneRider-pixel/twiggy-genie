@@ -126,6 +126,7 @@ eval/run_evals.py  the 40-intent eval
 - **What it is used for:** choosing which of the eight tools to call and writing the reply, in `app/agent.py` / `app/llm.py`. It cannot widen what the tools accept: diet, allergen and budget checks run in `app/tools.py` before any write, and the confirmation id is a database row the model cannot mint.
 - **What bounds it:** `LLM_MAX_TURNS` (default 12) model turns per session, then the deterministic planner; a 429 or any provider error falls back for that turn and records `fallback_reason`; `LLM_MODEL` / `LLM_PROVIDER` / `LLM_BASE_URL` make the provider swappable.
 - **Cost:** $0.007414 for the 40-intent eval run ($0.000185 per intent), measured by the harness from token counts.
+- **Quota spent during development:** the free tier's daily request limit was exhausted by repeated evaluation runs on 24 Dec 2026. While it is spent the demo degrades to the deterministic planner, which is the fallback described under Known limits - that is how the fallback was confirmed to be real rather than theoretical.
 - **Deterministic planner:** no model is called for it at all, so cost $0.00.
 - **Coding assistant:** written with Claude, pair-programming style, every line reviewed.
 - **Dataset and brief:** AccioJob's. Nothing in `data/` is generated.
