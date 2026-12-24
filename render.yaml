@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.12
+      # Free instances have no persistent disk, so the SQLite file is rebuilt on
+      # restart. Users, carts and orders are per-session state for a demo; the
+      # catalogue is read-only and always reseeded from data/.
+      - key: TWIGGY_DB
+        value: /tmp/twiggy.db
+      - key: LLM_PROVIDER
+        value: none
