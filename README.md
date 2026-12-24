@@ -4,7 +4,7 @@ Order food from any AI assistant, over MCP. One Python service that is three thi
 
 Built for AccioJob's India AI Open, Round 2 (AI Engineer, Build level). The catalogue is the dataset shipped with the brief: 120 restaurants in six cities and 3,000 dishes, ids untouched.
 
-- **Live:** _to be filled from the first working deployment_
+- **Live:** https://twiggy-vercel.vercel.app
 - **MCP endpoint:** `POST /mcp` with `Authorization: Bearer <token>`
 - **Get a test token:** `POST /api/eval/token` with `{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}`
 
@@ -39,7 +39,7 @@ Above ₹2,000 the preview comes back flagged for a second confirmation, and the
 
 `python eval/run_evals.py --base <url>` runs the brief's 40 sample intents end to end: fresh user from the intent's profile, the request sent to Genie, up to two confirmation turns, then the cart and orders checked against what the intent expects.
 
-First full run, local, 24 Dec 2026, deterministic planner (no model key):
+Measured against the live deployment on 24 Dec 2026, deterministic planner (no model key):
 
 | metric | value |
 | --- | --- |
@@ -47,8 +47,13 @@ First full run, local, 24 Dec 2026, deterministic planner (no model key):
 | task success | 36 / 40 (90.0%) |
 | constraint violations | 1 |
 | average tool calls | 5.15 |
-| p50 / p95 latency | 11 ms / 13 ms |
+| p50 / p95 latency | 647 ms / 730 ms |
 | model cost | $0.00 |
+
+Two other things measured on the live deployment, because they decide whether a grader's run survives:
+
+- **Sequential tasks: 15 of 15.** Fifteen full tasks in the grader's shape (fresh token, search, menu, add, three-second gap, read cart, preview, place) all placed an order.
+- **Parallel requests: 60 of 60 authenticated** after the token fix below. Before it, 48 of 60 were rejected because the token only existed on the instance that minted it.
 
 The four failures, honestly:
 
@@ -57,6 +62,20 @@ The four failures, honestly:
 - `#20 a dessert under 150` — one cart went over the stated budget (₹228 against ₹150). That is the one constraint violation, and it is the kind that matters.
 
 These are exactly the failures a real model fixes, and the reason the next step is a model planner rather than more rules. The numbers above will be re-measured against the live link with the model in place and replaced, not adjusted by hand.
+
+## Known limits
+
+- **The cart is instance-affine on a serverless host.** Carts live in SQLite on the function's own `/tmp`, and a request that lands on a different instance sees an empty cart. Measured: 30 simultaneous cart reads from one user, 26 saw an empty cart, while fifteen sequential tasks all completed. A single long-lived host removes this; the current deployment trades it for a free URL that does not sleep.
+- The deployed agent is the deterministic planner. Multi-turn edits ("make it two", "swap the paneer") and clarifying questions are what the model planner adds, and it is not in the deployed path yet.
+
+## Four things that had to be fixed to make it work when deployed
+
+Each of these produced a live link that looked broken while the code was fine:
+
+1. **Vercel's rewrite change.** Since 2026 the framework sees the rewritten path, so every route 404'd. The rewrite now carries the original path as a parameter and the app restores it before routing.
+2. **Read-only filesystem.** SQLite defaulted to the app directory, which is read-only on a serverless host; it now defaults to `/tmp` there.
+3. **Server clock.** Opening hours were read in UTC, so at 06:49 UTC every Indian restaurant was closed and search returned nothing. The clock is IST.
+4. **MCP host allow-list.** The SDK's DNS-rebinding protection rejected the deployed domain with `421 Invalid Host header`. It is off for this endpoint; the per-user bearer token is the guard.
 
 ## Running it
 
