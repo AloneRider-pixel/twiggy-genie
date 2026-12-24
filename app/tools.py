@@ -56,8 +56,12 @@ def _cart_view(user: dict) -> dict:
     restaurant = data.get_restaurant(restaurant_id) if restaurant_id else None
     lat, lng = data.user_location(user.get("city"), user.get("lat"), user.get("lng"))
     eta = data.eta_minutes(restaurant, [d for d, _ in items], lat, lng) if restaurant else None
+    budget = user.get("budget") or 0
     return {
         "items": lines, "total": total, "item_count": sum(q for _, q in items),
+        # A budget is a promise the user made to themselves. Crossing it is not
+        # forbidden - it is flagged, so the agent asks again before ordering.
+        "over_budget": bool(budget and total > budget), "budget": budget,
         "restaurant": {"id": restaurant.id, "name": restaurant.name} if restaurant else None,
         "eta_minutes": eta,
         "needs_extra_confirmation": guardrails.needs_second_confirmation(total),
