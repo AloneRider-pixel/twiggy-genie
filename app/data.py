@@ -184,10 +184,18 @@ def search_restaurants(
             continue
 
         if q:
+            # Token match, not substring: "chicken biryani" has to find
+            # "Chicken Dum Biryani", and a phrase test would miss it.
+            tokens = [t for t in q.replace(",", " ").split() if len(t) > 2]
             haystack = f"{r.name} {r.cuisine} {r.description}".lower()
-            dish_hit = any(q in d.name.lower() for d in menu)
-            if q not in haystack and not dish_hit:
-                continue
+            dish_names = " ".join(d.name.lower() for d in menu)
+            combined = haystack + " " + dish_names
+            if tokens and not all(t in combined for t in tokens):
+                # No single restaurant carries every word ("chicken biryani" with no
+                # kitchen doing both). Keep it if it matches any word, so the caller
+                # gets the nearest thing rather than nothing.
+                if not any(t in combined for t in tokens):
+                    continue
 
         results.append({
             "id": r.id, "name": r.name, "city": r.city, "cuisine": r.cuisine,
@@ -195,6 +203,14 @@ def search_restaurants(
             "eta_minutes": eta, "is_open": is_open_now(r),
             "cheapest_dish": cheapest, "veg_only_ok": all(d.veg_type == "veg" for d in menu) if menu else False,
         })
+
+    if not results and q:
+        # Nothing matched the words at all ("light jain lunch" against menus that never
+        # say "lunch"). Fall back to the structured filters so the caller still has
+        # something to offer rather than an empty list.
+        return search_restaurants(city=city, query=None, cuisine=cuisine, veg_only=veg_only,
+                                  max_price=max_price, min_rating=min_rating, max_eta=max_eta,
+                                  open_now=open_now, user_lat=user_lat, user_lng=user_lng, limit=limit)
 
     results.sort(key=lambda x: (-x["rating"], x["eta_minutes"]))
     return results[:limit]
