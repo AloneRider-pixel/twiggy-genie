@@ -22,8 +22,12 @@ function el(tag, cls, text) {
   return n;
 }
 
-function addMessage(who, text) {
-  const row = el('div', 'msg ' + who);
+function fmt(text) {
+  const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return escaped.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\n/g, '<br>');
+}
+
+function addMessage(who, text) {  const row = el('div', 'msg ' + who);
   row.appendChild(el('div', 'who', who === 'user' ? 'You' : 'Genie'));
   const bubble = el('div', 'bubble', text);
   row.appendChild(bubble);
@@ -163,6 +167,7 @@ async function send(text) {
         else if (name === 'cart') renderCart(data);
         else if (name === 'token') bubble.textContent += data;
         else if (name === 'done') {
+          bubble.innerHTML = fmt(bubble.textContent);
           const cartRes = await fetch('/api/cart', { headers: { authorization: 'Bearer ' + state.token } });
           if (cartRes.ok) renderCart(await cartRes.json());
           const orderRes = await fetch('/api/orders', { headers: { authorization: 'Bearer ' + state.token } });
