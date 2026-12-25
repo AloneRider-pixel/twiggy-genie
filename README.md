@@ -83,7 +83,7 @@ The number is reported as measured. Nothing here was adjusted by hand to look be
 ## Known limits
 
 - **The cart is instance-affine on a serverless host.** Carts live in SQLite on the function's own `/tmp`, and a request that lands on a different instance sees an empty cart. Measured: 30 simultaneous cart reads from one user, 26 saw an empty cart, while fifteen sequential tasks all completed. A single long-lived host removes this; the current deployment trades it for a free URL that does not sleep.
-- **Closed hours are a flag, not a block.** Search prefers restaurants open at the current IST hour, and when nothing is open it falls back to the closed ones with `is_open: false` and `closed_fallback: true` rather than returning an empty catalogue. Adding to the cart and placing the order still work, with `restaurant_closed: true` on the response, so a request at 1am behaves like a request at 1pm. This was a real bug found at 00:35 IST: every restaurant was closed, search returned zero, and the whole flow looked broken.
+- **Closed hours are enforced, not a flag.** The brief's rule is that a closed restaurant cannot take an order, so it does not: `add_to_cart`, `preview_order` and `place_order` all refuse with `restaurant_closed`, naming the restaurant and when it opens (`opens_at`, `opens_in_minutes`). Search still shows closed kitchens rather than an empty catalogue, carrying `is_open: false` and the same opening time, and it prefers whatever is open now. The dataset has 108 kitchens on 10:00-23:00 and 12 on 18:00-02:00, so between 02:00 and 10:00 IST nothing is open anywhere; in that window Genie says so and gives the next opening time instead of pretending to order. This started as a real bug found at 00:35 IST, when every restaurant read as closed and the whole flow looked broken: the clock fix below is what made the hours trustworthy, and only then did enforcing them become safe.
 - **A limit stated in conversation is not enforced in code.** `add_to_cart` refuses an add that would push the cart past the budget on the user's profile, before the write. A budget the user says in words ("a dessert under 150") is not a profile field, so it is left to the model to respect, and on one of the 40 intents it did not.
 - **Provider rate limits fall back, they do not fail.** The demo runs on a free-tier key with a per-minute token cap. When the provider returns 429, that turn is served by the deterministic planner and the response carries `fallback_reason`. A public demo therefore degrades to the rules planner under load instead of erroring. `eval/run_evals.py` reports `mostly_rules` so a measured number always says which planner produced it.
 - **Per-session model cap.** `LLM_MAX_TURNS` (default 12) limits model turns per session; past it the turn goes to the deterministic planner. A stranger's traffic on the public demo spends the free tier, so the cap bounds it.
@@ -120,6 +120,23 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload            # http://localhost:8000
 python eval/run_evals.py --base http://localhost:8000
 ```
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+pytest -q          # 17 tests, no API key needed
+```
+
+The suite covers the rules that carry the marks rather than the plumbing: an allergen dish refused with the cart left untouched, diet and Jain enforcement, the budget checked before the write, a confirmation id that is required, single-use and expiring, a closed kitchen refusing an order (including one that closes between preview and place), the order-status simulator, one user unable to read another's cart, injected description text stripped before it reaches a model, and `/mcp` answering 401 without a bearer and listing exactly the eight tool names with one.
+
+Two engineering notes worth knowing when reading the repo. The front end (`static/genie.js`, `static/style.css`) was deployed before it was committed, so the public repo briefly held an `index.html` with no script or stylesheet; both files are now in the repo byte for byte as served. And the live deployment is a Vercel build artefact rather than a git integration, which is how the repo and the URL were able to drift apart in the first place.
+
+## Language: Hinglish works, not only English
+
+Genie takes a request in Hindi, Hinglish or English and answers in the language it was asked in. The model planner handles that on its own; the deterministic planner would not, so it carries a gloss layer for the words that actually change an order (`haan`/`nahi` for confirm and cancel, `ek`/`do`/`teen` for quantity, `jaldi` for a delivery-time limit, `sasta` and `300 ke andar`/`300 se kam` for a budget, `order karo`, `cancel karo`, `kitna`, `theek hai`). Food words are matched against the dataset's own dish and cuisine vocabulary, so "paneer wala kuch jaldi, 300 ke andar" searches for paneer rather than for nothing in particular.
+
+"The usual" or "same as last time" is answered from the user's own order history: it rebuilds the last order through the same tools, so the guardrails still apply to a repeat.
 
 Environment (see `.env.example`): `TWIGGY_DB` for the SQLite path, `LLM_PROVIDER` / `LLM_API_KEY` / `LLM_MODEL` for the model. With no key the agent runs its deterministic planner, so the demo never depends on a key being valid.
 

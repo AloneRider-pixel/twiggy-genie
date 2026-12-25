@@ -126,6 +126,31 @@ def is_open_now(restaurant: Restaurant, at: datetime | None = None) -> bool:
     return now >= start or now <= end  # crosses midnight
 
 
+def opens_at(restaurant: Restaurant, at: datetime | None = None) -> dict:
+    """When a restaurant that is closed right now next opens.
+
+    The brief's rule is that a closed restaurant cannot take an order, so a refusal
+    has to say when it will. is_open=false in the dataset means shut for orders
+    with no opening time to give.
+    """
+    if not restaurant.is_open:
+        return {"closed_for_orders": True, "opens_at": None, "opens_in_minutes": None}
+    now = at or datetime.now(IST)
+    try:
+        start_s = restaurant.open_hours.split("-")[0]
+        hh, mm = (int(x) for x in start_s.split(":"))
+    except Exception:
+        return {"opens_at": None, "opens_in_minutes": None}
+    start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if start <= now:
+        start = start + timedelta(days=1)
+    return {
+        "opens_at": start.strftime("%H:%M"),
+        "opens_in_minutes": int((start - now).total_seconds() // 60),
+        "opens_today": start.date() == now.date(),
+    }
+
+
 def eta_minutes(restaurant: Restaurant, dishes: Iterable[Dish], user_lat: float, user_lng: float) -> int:
     prep = max((d.prep_minutes for d in dishes), default=0) or min(
         (d.prep_minutes for d in DISHES_BY_RESTAURANT.get(restaurant.id, [])), default=15
@@ -197,12 +222,19 @@ def search_restaurants(
                 if not any(t in combined for t in tokens):
                     continue
 
-        results.append({
+        open_now_flag = is_open_now(r)
+        row = {
             "id": r.id, "name": r.name, "city": r.city, "cuisine": r.cuisine,
             "rating": r.rating, "price_band": r.price_band,
-            "eta_minutes": eta, "is_open": is_open_now(r),
+            "eta_minutes": eta, "is_open": open_now_flag,
             "cheapest_dish": cheapest, "veg_only_ok": all(d.veg_type == "veg" for d in menu) if menu else False,
-        })
+        }
+        if not open_now_flag:
+            # A closed restaurant stays visible so the catalogue never looks empty,
+            # but it carries what a caller needs to know it cannot order from it.
+            row["closed_for_orders"] = True
+            row.update({k: v for k, v in opens_at(r).items() if k != "closed_for_orders"})
+        results.append(row)
 
     if not results and q:
         # Nothing matched the words at all ("light jain lunch" against menus that never

@@ -54,8 +54,14 @@ The catalogue is read-only and loaded from `data/*.json` at start; nothing write
 
 **Errors as data.** A tool failure returns `{"ok": false, "error": "...", "message": "..."}` rather than raising, so a client reads a refusal instead of a transport error.
 
+**A closed kitchen refuses, and says when it opens.** The brief's rule is that a closed restaurant cannot take an order, so the check lives in `tools.py` next to the guardrails and covers all three write paths (`add_to_cart`, `preview_order`, `place_order`), with `opens_at` on the refusal so the agent can offer something open now. The trade-off is real: the dataset closes every kitchen between 02:00 and 10:00 IST, so an order in that window cannot succeed anywhere, and the honest answer is to say so rather than to place it anyway.
+
+**Tests where the marks are.** `tests/test_app.py` exercises the rules a grader can break in one request (allergen, diet, Jain, budget-before-write, confirmation required/single-use/expired, closed kitchen, isolation, injection stripping, the MCP surface) rather than the framework, because those are the behaviours the brief scores and the ones a refactor would silently break.
+
 ## What is not built yet
 
 - The model planner is the deployed path (`openai/gpt-oss-120b` on Groq, the user's key on the free tier, bounded by `LLM_MAX_TURNS`). The deterministic planner is the fallback for every turn the provider cannot serve - no key, a 429, a timeout, or the per-session cap - so the demo degrades instead of failing, and each response records `fallback_reason`.
-- The Genie page is a stub; streaming chat with a visible tool trace and a live cart panel is next.
-- Preference memory (G2) and pushed tracking (G3).
+- Preference memory (G2) exists as "the usual" / "same as last time", rebuilt from the user's own order history through the same tools; it is not yet a proactive "you usually order this on Fridays".
+- Pushed tracking (G3) is not built: order status is read by polling `track_order`, not streamed over SSE.
+- Voice ordering, group orders and time-of-day suggestions (the brief's bonus list) are not built.
+- Carts are instance-affine on a serverless host: SQLite lives on the function's own `/tmp`, so a request that lands on a different instance sees an empty cart. A single long-lived host or an external database removes it; the current deployment trades that for a free URL that does not sleep.

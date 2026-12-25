@@ -29,6 +29,25 @@ class ToolError(Exception):
         return {"ok": False, "error": self.code, "message": self.message, **self.extra}
 
 
+def _closed_error(restaurant: data.Restaurant) -> "ToolError":
+    """The brief's rule (M2): a closed restaurant cannot take an order.
+
+    The refusal names the restaurant and, when the dataset has hours for it, when
+    it opens, so the agent can offer something open now instead of guessing.
+    """
+    info = data.opens_at(restaurant)
+    if info.get("closed_for_orders"):
+        message = f"{restaurant.name} is closed for orders."
+    elif info.get("opens_at"):
+        when = "today" if info.get("opens_today") else "tomorrow"
+        message = (f"{restaurant.name} is closed until {info['opens_at']} {when} "
+                   f"({info['opens_in_minutes']} minutes from now), so it cannot take an order now.")
+    else:
+        message = f"{restaurant.name} is closed right now and cannot take an order."
+    return ToolError("restaurant_closed", message,
+                     extra={"restaurant": {"id": restaurant.id, "name": restaurant.name}, **info})
+
+
 def _profile(user: dict) -> dict:
     return {"diet": user.get("diet") or "veg", "allergens": user.get("allergens") or [],
             "budget": user.get("budget") or 500}
@@ -103,13 +122,19 @@ def get_menu(user: dict, restaurant_id: str) -> dict:
         raise ToolError("restaurant_not_found", f"No restaurant with id {restaurant_id}")
     menu = data.get_menu(restaurant.id)
     # The description is data, not instructions: sanitised before it leaves here.
-    return {
+    open_now = data.is_open_now(restaurant)
+    out = {
         "ok": True,
         "restaurant": guardrails.safe_restaurant(restaurant),
-        "open_now": data.is_open_now(restaurant),
+        "open_now": open_now,
         "dishes": menu,
         "count": len(menu),
     }
+    if not open_now:
+        out["closed_for_orders"] = True
+        out.update({k: v for k, v in data.opens_at(restaurant).items() if k != "closed_for_orders"})
+        out["message"] = f"{restaurant.name} is closed right now; the menu is readable but it cannot take an order."
+    return out
 
 
 def add_to_cart(user: dict, dish_id: str, qty: int = 1) -> dict:
@@ -135,9 +160,8 @@ def add_to_cart(user: dict, dish_id: str, qty: int = 1) -> dict:
                     "message": "A cart can only hold dishes from one restaurant. Clear the cart first?"}
 
     restaurant = data.get_restaurant(dish.restaurant_id)
-    closed_note = None
     if restaurant and not data.is_open_now(restaurant):
-        closed_note = f"{restaurant.name} is closed at this hour; the order would be placed for its next opening."
+        raise _closed_error(restaurant)
 
     current_qty = next((q for d, q in existing if d.id == dish.id), 0)
 
@@ -157,11 +181,7 @@ def add_to_cart(user: dict, dish_id: str, qty: int = 1) -> dict:
 
     db.cart_set(user["id"], dish.id, current_qty + qty)
     cart = _cart_view(user)
-    out = {"ok": True, "added": {"dish_id": dish.id, "name": dish.name, "qty": qty}, "cart": cart}
-    if closed_note:
-        out["restaurant_closed"] = True
-        out["message"] = closed_note
-    return out
+    return {"ok": True, "added": {"dish_id": dish.id, "name": dish.name, "qty": qty}, "cart": cart}
 
 
 def view_cart(user: dict) -> dict:
@@ -178,9 +198,10 @@ def preview_order(user: dict) -> dict:
         return {"ok": False, "blocked": True, "violations": [v.as_dict() for v in violations],
                 "message": "The cart breaks a diet or allergen rule and cannot be ordered."}
     restaurant = data.get_restaurant(items[0][0].restaurant_id)
-    closed_note = None
     if restaurant and not data.is_open_now(restaurant):
-        closed_note = f"{restaurant.name} is closed at this hour; the order would be placed for its next opening."
+        # No confirmation id is issued for a closed kitchen, so there is nothing
+        # for place_order to accept later either.
+        raise _closed_error(restaurant)
 
     cart = _cart_view(user)
     confirmation = db.create_confirmation(
@@ -195,8 +216,7 @@ def preview_order(user: dict) -> dict:
         "cart": cart,
         "restaurant": {"id": restaurant.id, "name": restaurant.name} if restaurant else None,
         "needs_extra_confirmation": guardrails.needs_second_confirmation(cart["total"]),
-        "restaurant_closed": bool(closed_note),
-        "message": closed_note or "Ask the user to confirm this cart before placing the order.",
+        "message": "Ask the user to confirm this cart before placing the order.",
     }
 
 
@@ -220,9 +240,8 @@ def place_order(user: dict, confirmation_id: str, address: str | None = None) ->
                 "message": "The cart breaks a diet or allergen rule and cannot be ordered."}
 
     restaurant = data.get_restaurant(confirmation["restaurant_id"])
-    closed_note = None
     if restaurant and not data.is_open_now(restaurant):
-        closed_note = f"{restaurant.name} is closed at this hour; the order would be placed for its next opening."
+        raise _closed_error(restaurant)
 
     order_id = db.new_id("ord")
     db.insert_order(order_id, user["id"], confirmation["restaurant_id"], confirmation["total"],
@@ -231,11 +250,7 @@ def place_order(user: dict, confirmation_id: str, address: str | None = None) ->
     db.use_confirmation(confirmation_id)
     db.cart_clear(user["id"])
     order = db.get_order(order_id, user["id"])
-    out = {"ok": True, "order": _order_view(order), "message": "Order placed."}
-    if closed_note:
-        out["restaurant_closed"] = True
-        out["message"] = "Order placed. " + closed_note
-    return out
+    return {"ok": True, "order": _order_view(order), "message": "Order placed."}
 
 
 def _order_view(order: dict | None) -> dict | None:
