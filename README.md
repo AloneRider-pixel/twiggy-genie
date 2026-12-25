@@ -80,6 +80,22 @@ The four failures, honestly:
 
 The number is reported as measured. Nothing here was adjusted by hand to look better.
 
+## Feature status
+
+| Area | Status |
+| --- | --- |
+| M1 auth and profile | Done. Sign up and log in (PBKDF2-hashed passwords), profile with address, diet, allergens and default budget, every cart and order scoped to one user. |
+| M2 commerce API | Done. Search with cuisine, veg, price, rating and ETA filters; ETA = prep + distance travel; PLACED to DELIVERED driven by the simulator; a closed kitchen refuses the order. |
+| M3 MCP server | Done. The eight named tools with typed schemas over Streamable HTTP at `/mcp`, a bearer per user, and a confirmation id `place_order` cannot do without. |
+| M4 Genie agent | Done. Multi-turn edits, one clarifying question when the request is ambiguous, cart preview and a yes before ordering. |
+| M5 guardrails | Done. Diet, allergen and budget checks in code before any write, a second confirmation above Rs 2,000, and injected description text stripped before it reaches a model. |
+| M6 evals | Done. 40 sample intents end to end; numbers under "What it measured". |
+| Tests | Done. 17 pytest tests over the rules that carry the marks. |
+| G1 streaming and tool trace | Done. SSE from `/api/chat/stream`, tool calls rendered in the page. |
+| G2 preference memory | Done, narrowly: "the usual" or "same as last time" rebuilds the last order through the same tools. No proactive "you usually order this on Fridays". |
+| G3 pushed tracking | Not built. Order status is polled through `track_order`. |
+| Bonus | Hinglish and Hindi understood in both planners. Voice ordering, group orders and time-of-day suggestions are not built. |
+
 ## Known limits
 
 - **The cart is instance-affine on a serverless host.** Carts live in SQLite on the function's own `/tmp`, and a request that lands on a different instance sees an empty cart. Measured: 30 simultaneous cart reads from one user, 26 saw an empty cart, while fifteen sequential tasks all completed. A single long-lived host removes this; the current deployment trades it for a free URL that does not sleep.
@@ -162,5 +178,5 @@ eval/run_evals.py  the 40-intent eval
 - **Cost:** $0.007414 for the 40-intent eval run ($0.000185 per intent), measured by the harness from token counts.
 - **Quota spent during development:** the free tier's daily request limit was exhausted by repeated evaluation runs on 24 Dec 2026. While it is spent the demo degrades to the deterministic planner, which is the fallback described under Known limits - that is how the fallback was confirmed to be real rather than theoretical.
 - **Deterministic planner:** no model is called for it at all, so cost $0.00.
-- **Coding assistant:** written with Claude, pair-programming style, every line reviewed.
+- **Coding assistant:** the code in this repo was written by an AI coding assistant (Claude) working from the brief and from the decisions below, not typed line by line by hand. The brief allows any AI tool and asks where and why it was used, so this is that record: the assistant wrote the code, ran the evals, and found and fixed the four deployment bugs listed above. The decisions were not generated - the eight tools as the only way to act, guardrails in `tools.py` rather than in the prompt, confirmation ids as database rows the model cannot mint, a deterministic planner so the demo survives a dead key, enforcing closed hours even though it empties the catalogue between 02:00 and 10:00 IST, and spending the remaining time on tests rather than on more features. The walkthrough is where those choices get explained.
 - **Dataset and brief:** AccioJob's. Nothing in `data/` is generated.
