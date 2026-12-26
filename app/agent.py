@@ -270,6 +270,28 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
         return {"reply": prev.get("message", "I could not rebuild that order."),
                 "tool_calls": calls, "cart": tools.view_cart(user)}
 
+    # A cart can only hold one restaurant. When the add was refused for that reason,
+    # "yes" means clear it and add the new dish.
+    if session.get("pending_swap"):
+        if re.search(r"\b(yes|yeah|yep|sure|ok|okay|clear it|go ahead|do it)\b", low):
+            dish_id = session.pop("pending_swap")
+            db.cart_clear(user["id"])
+            out = call("add_to_cart", lambda: tools.add_to_cart(user, dish_id, 1), dish_id=dish_id)
+            if out.get("ok"):
+                prev = call("preview_order", lambda: tools.preview_order(user))
+                if prev.get("ok"):
+                    session["pending_confirmation"] = prev["confirmation_id"]
+                    return {"reply": (f"Cart cleared and {out['added']['name']} added. "
+                                      f"{_cart_sentence(prev['cart'])} Shall I place it?"),
+                            "tool_calls": calls, "cart": prev["cart"], "ask": True}
+                return {"reply": _cart_sentence(out.get("cart") or {}), "tool_calls": calls,
+                        "cart": out.get("cart")}
+            return {"reply": out.get("message", "I could not add that."), "tool_calls": calls}
+        if re.search(r"\b(no|nope|don't|cancel|stop|keep)\b", low):
+            session.pop("pending_swap", None)
+            return {"reply": "Keeping your cart as it is. Tell me what you would like to do next.",
+                    "tool_calls": calls}
+
     # Accept a suggestion: "yes" after a proposal adds it and moves to preview.
     if session.get("suggested_dish"):
         if re.search(r"\b(yes|yeah|yep|sure|ok|okay|add it|go ahead|do it)\b", low):
@@ -457,6 +479,15 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
             profile = _profile_of(user)
             fits = [d for d in data.DISHES.values() if not _blocked(d.id, profile)]
             dish = max(fits, key=lambda d: d.price) if fits else None
+        vague = re.search(r"\b(something|anything|dish|dishes|kuch)\b", low)
+        if dish is not None and vague and not _blocked(dish.id, _profile_of(user)):
+            # "add a paneer dish" is a request for a suggestion, not a decision: offer
+            # one and wait, instead of putting it in the cart unasked.
+            house = data.get_restaurant(dish.restaurant_id)
+            session["suggested_dish"] = dish.id
+            return {"reply": (f"{dish.name} at {house.name if house else 'the kitchen'} is Rs {dish.price}. "
+                              f"Want me to add it?"), "tool_calls": calls,
+                    "suggested_dish": dish.id, "ask": True}
         if dish is not None:
             out = call("add_to_cart", lambda: tools.add_to_cart(user, dish.id, 1), dish_id=dish.id)
             if out.get("ok"):
@@ -479,6 +510,9 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
                     reply += " Jain dishes have to be cooked without root vegetables, so this one is out."
                 elif code == "over_budget":
                     reply += " Say the word if you want to raise the budget."
+                elif code == "single_restaurant":
+                    session["pending_swap"] = dish.id
+                    reply += f" Say yes and I will clear the cart and add {dish.name} instead."
                 alt = _safe_alternative(user, dish)
                 if alt:
                     reply += f" Closest that fits: {alt['name']} at Rs {alt['price']}."
