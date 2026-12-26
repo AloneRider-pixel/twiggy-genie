@@ -15,6 +15,9 @@ import time
 
 os.environ.setdefault("TWIGGY_DB", os.path.join(tempfile.mkdtemp(), "test.db"))
 os.environ.pop("LLM_API_KEY", None)  # tests must not depend on a provider
+# Pin the demo clock: the catalogue keeps shop hours, so a suite run at midnight
+# would see every kitchen closed and fail on behaviour that is correct by day.
+os.environ.setdefault("TWIGGY_DEMO_NOW", "12:30")
 
 import pytest
 from fastapi.testclient import TestClient
