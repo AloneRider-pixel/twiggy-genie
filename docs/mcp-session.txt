@@ -1,0 +1,64 @@
+MCP client session against the live deployment, 2026-12-26.
+
+Client: the official MCP Python SDK over streamable HTTP (mcp==2.3.0), not curl.
+Server: https://twiggy-vercel.vercel.app/mcp with a per-user bearer minted by
+        POST /api/eval/token for profile {diet: veg, allergens: [peanut], city: Bengaluru, budget: 500}.
+The bearer token is redacted below; everything else is the client's own output.
+
+eval/token 200 {"token": "<redacted>"
+chat 200 planner= None fallback_reason= RuntimeError: provider 429: {"error":{"message":"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01m07vb7b2ebbtnzfadghvh72q` service tier `on_demand` on tokens per minute (TPM) tools= [None, None]
+TOOLS: ['search_restaurants', 'get_menu', 'add_to_cart', 'view_cart', 'preview_order', 'place_order', 'track_order', 'cancel_order']
+search: {
+  "ok": true,
+  "count": 8,
+  "restaurants": [
+    {
+      "id": "R073",
+      "name": "Tadka Cafe 73",
+      "city": "Bengaluru",
+      "cuisine": "North Indian",
+      "rating": 4.6,
+      "price_band": 3,
+      "eta_minutes": 23,
+      "is_open": true,
+      "cheapest_dish": 272,
+      "veg_onl
+menu: R073 dishes= 25 pick= Paneer Butter Masala D1804
+add: {
+  "ok": true,
+  "added": {
+    "dish_id": "D1804",
+    "name": "Paneer Butter Masala",
+    "qty": 1
+  },
+  "cart": {
+    "items": [
+      {
+        "dish_id": "D1804",
+        "name": "Paneer Butter
+preview: {"ok": true, "confirmation_id": "cf_3b6c427782c088f7", "expires_in_seconds": 899, "cart": {"items": [{"dish_id": "D1804", "name": "Paneer Butter Masala", "qty": 1, "price": 409, "line_total": 409, "veg_type": "veg", "allergens": ["dairy"]}], "total": 409, "item_count": 1, "over_budget": false, "budg
+place(bogus): {
+  "ok": false,
+  "error": "confirmation_invalid",
+  "message": "That confirmation id is not valid for this user"
+}
+place(real): {
+  "ok": true,
+  "order": {
+    "order_id": "ord_50be84e2d204fe11",
+    "status": "PLACED",
+    "total": 409,
+    "eta_minutes": 33,
+    "restaurant": {
+      "id": "R073",
+      "name": "Tadka Cafe 
+track: {
+  "ok": true,
+  "order": {
+    "order_id": "ord_50be84e2d204fe11",
+    "status": "PLACED",
+    "total": 409,
+    "eta_minutes": 33,
+    "restaurant": {
+      "id": "R073",
+      "name": "Tadka Cafe 
