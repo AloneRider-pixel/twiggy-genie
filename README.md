@@ -63,7 +63,7 @@ Measured on the same deployment, deterministic planner (no model key), same 40 i
 | p50 / p95 latency | 647 ms / 730 ms |
 | model cost | $0.00 |
 
-So the model is not yet ahead of the rules on this eval: 87.5% against 90.0% on the same 40 intents. What the model adds is not visible in that number, because the intents are single-turn and mostly explicit. Two examples from the live demo that the rules planner cannot do at all: a multi-turn "make it two" that edits the cart instead of starting over, and a clarifying question when a request is genuinely ambiguous instead of guessing. Neither is scored here.
+So the model is not yet ahead of the rules on this eval: 87.5% against 90.0% on the same 40 intents. What the model adds is not visible in that number, because the intents are single-turn and mostly explicit. Two examples from the live demo that the rules planner cannot do at all: a multi-turn "make it two" that edits the cart instead of starting over, and a clarifying question when a request is genuinely ambiguous instead of guessing. Multi-turn editing is now scored: `tests/test_app.py` adds a paneer dish, says "make it two", and asserts the cart holds two of that dish, on the deterministic planner with no model key. The clarifying question is still a line in the system prompt rather than a tested behaviour, and it is not scored.
 
 The model number above was measured before the two search-matching fallbacks described under Known limits; runs after that change were dominated by provider rate limiting on the free tier, which the harness now reports rather than hiding. The model figure has not been re-measured cleanly since, and it is left as it was measured rather than restated.
 
