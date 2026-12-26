@@ -22,6 +22,25 @@ MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 API_KEY = os.environ.get("LLM_API_KEY", "")
 MAX_STEPS = 5
 
+# A free tier is not a guarantee. The chain is tried in order, each provider gets
+# one short retry when it rate-limits, and the deterministic planner answers when
+# every provider is out, so a judge never sees an error page.
+GEMINI_BASE = os.environ.get("LLM_FALLBACK_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+GEMINI_MODEL = os.environ.get("LLM_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+GEMINI_KEY = os.environ.get("LLM_FALLBACK_KEY", "")
+RATE_LIMIT_WAIT = float(os.environ.get("LLM_RETRY_WAIT", "1.5"))
+
+
+def providers() -> list[dict]:
+    """Configured providers, in the order they are tried."""
+    out = []
+    if API_KEY and os.environ.get("LLM_PROVIDER", "groq") != "none":
+        out.append({"name": os.environ.get("LLM_PROVIDER", "groq"), "base": BASE_URL,
+                    "model": MODEL, "key": API_KEY})
+    if GEMINI_KEY:
+        out.append({"name": "gemini", "base": GEMINI_BASE, "model": GEMINI_MODEL, "key": GEMINI_KEY})
+    return out
+
 SYSTEM = (
     "You are Genie, the ordering agent for Twiggy, a food delivery app in six Indian cities "
     "(Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune). "
@@ -91,24 +110,47 @@ DISPATCH = {
 
 
 def available() -> bool:
-    return bool(API_KEY) and os.environ.get("LLM_PROVIDER", "groq") != "none"
+    return bool(providers())
 
 
-def _call_model(messages: list[dict], timeout: float = 25.0) -> dict:
-    payload = {"model": MODEL, "messages": messages, "tools": TOOL_SCHEMAS,
+def _call_model(provider: dict, messages: list[dict], timeout: float = 25.0) -> dict:
+    payload = {"model": provider["model"], "messages": messages, "tools": TOOL_SCHEMAS,
                "tool_choice": "auto", "temperature": 0.2, "max_tokens": 700}
-    headers = {"Authorization": f"Bearer {API_KEY}", "content-type": "application/json"}
+    headers = {"Authorization": f"Bearer {provider['key']}", "content-type": "application/json"}
     with httpx.Client(timeout=timeout) as client:
-        r = client.post(f"{BASE_URL.rstrip('/')}/chat/completions", json=payload, headers=headers)
+        r = client.post(f"{provider['base'].rstrip('/')}/chat/completions", json=payload, headers=headers)
         if r.status_code >= 400:
             # Surface the provider's own words: a wrong model name and a dead key look
             # identical from the status code alone.
-            raise RuntimeError(f"provider {r.status_code}: {r.text[:200]}")
+            raise RuntimeError(f"{provider['name']} {r.status_code}: {r.text[:200]}")
         return r.json()
 
 
+def _call_with_retry(provider: dict, messages: list[dict]) -> dict:
+    """One call, and one more after a short wait when the provider rate-limits."""
+    try:
+        return _call_model(provider, messages)
+    except RuntimeError as exc:
+        text = str(exc)
+        if " 429" in text or "rate" in text.lower():
+            time.sleep(RATE_LIMIT_WAIT)
+            return _call_model(provider, messages)
+        raise
+
+
 def run(user: dict, message: str, history: list[dict]) -> dict:
-    """One agent turn. Returns the reply, the tool trace, and token usage for cost."""
+    """One agent turn, walking the provider chain until one answers."""
+    errors = []
+    for provider in providers():
+        try:
+            return _run_provider(provider, user, message, history)
+        except Exception as exc:  # dead key, quota, model gone: try the next one
+            errors.append(f"{type(exc).__name__}: {exc}"[:200])
+    raise RuntimeError("; ".join(errors) or "no provider configured")
+
+
+def _run_provider(provider: dict, user: dict, message: str, history: list[dict]) -> dict:
+    """One agent turn on one provider. Returns the reply, the tool trace and usage."""
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "system", "content": f"User profile: diet={user.get('diet')}, "
                                               f"allergens={user.get('allergens') or 'none'}, "
@@ -121,7 +163,7 @@ def run(user: dict, message: str, history: list[dict]) -> dict:
     started = time.time()
 
     for _ in range(MAX_STEPS):
-        data = _call_model(messages)
+        data = _call_with_retry(provider, messages)
         u = data.get("usage") or {}
         usage["prompt_tokens"] += u.get("prompt_tokens", 0)
         usage["completion_tokens"] += u.get("completion_tokens", 0)
@@ -130,7 +172,8 @@ def run(user: dict, message: str, history: list[dict]) -> dict:
 
         if not calls:
             return {"reply": (choice.get("content") or "").strip(), "tool_calls": trace,
-                    "usage": usage, "latency_ms": int((time.time() - started) * 1000)}
+                    "usage": usage, "provider": provider["name"], "model": provider["model"],
+                    "latency_ms": int((time.time() - started) * 1000)}
 
         messages.append({"role": "assistant", "content": choice.get("content") or "", "tool_calls": calls})
         for call in calls:
@@ -154,7 +197,8 @@ def run(user: dict, message: str, history: list[dict]) -> dict:
                              "content": json.dumps(_trim(result))})
 
     return {"reply": "I have not finished that in one go - shall I carry on from the cart?",
-            "tool_calls": trace, "usage": usage, "latency_ms": int((time.time() - started) * 1000)}
+            "tool_calls": trace, "usage": usage, "provider": provider["name"],
+            "model": provider["model"], "latency_ms": int((time.time() - started) * 1000)}
 
 
 def _trim(result, limit: int = 1600):
