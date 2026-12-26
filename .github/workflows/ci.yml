@@ -1,0 +1,32 @@
+name: CI
+
+# Python 3.10 on purpose: render.yaml pins PYTHON_VERSION 3.10.12, so 3.10 is the
+# interpreter this app actually deploys on. The suite fails on 3.12 in CI (run #1,
+# 26 Dec 2026) while passing 17/17 on 3.10 locally - that is a fact about the code
+# worth fixing, not a reason to leave a red badge. Widen this pin only once 3.12
+# is green.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt pytest
+      - name: Run the suite
+        run: |
+          set -o pipefail
+          pytest -q | tee /tmp/pytest.log
+          grep -Eq '[1-9][0-9]* passed' /tmp/pytest.log || { echo "no tests passed"; exit 1; }
