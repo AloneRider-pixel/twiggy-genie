@@ -17,7 +17,7 @@ import re
 import time
 from typing import Iterator
 
-from . import data, db, llm, tools
+from . import data, db, guardrails, llm, tools
 
 SYSTEM = (
     "You are Genie, the ordering agent for Twiggy, a food delivery app in six Indian cities. "
@@ -122,10 +122,114 @@ def _query_from(text: str) -> str | None:
     return " ".join(dict.fromkeys(words)) or None
 
 
+# ---------------------------------------------------------------- dish matching
+_SIZE_WORDS = {"regular", "large", "small", "combo", "special", "mini", "double", "single",
+               "plain", "extra", "full", "half", "plate", "meal", "house", "jumbo", "family"}
+
+_QUERY_STOP = {"add", "added", "to", "my", "cart", "the", "a", "an", "please", "some",
+               "something", "anything", "with", "want", "wanted", "would", "like", "get",
+               "me", "i", "you", "have", "dish", "dishes", "item", "items", "in", "under",
+               "and", "for", "of", "it", "order", "now", "can", "could", "just", "also",
+               "any", "give", "put", "into", "that", "this", "is", "are", "do", "does",
+               "what", "which", "your", "mine", "one", "two", "hey", "hi", "there", "us"}
+
+# Jain food leaves out root vegetables. The catalogue does not label onion as an
+# allergen, so the rule has to be stated here or "add something with onion" would
+# fall through to a dish suggestion.
+_ROOT_VEG = {"onion", "onions", "pyaz", "garlic", "lasan", "potato", "potatoes", "aloo",
+             "ginger", "adrak", "radish", "mooli", "carrot", "carrots", "beetroot", "beet"}
+
+
+def _name_tokens(name: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]+", name.lower()) if w not in _SIZE_WORDS}
+
+
+def _food_phrase(text: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z]+", text.lower())
+            if w not in _QUERY_STOP and len(w) > 2]
+
+
+def _find_dish(user: dict, text: str):
+    """The catalogue dish the sentence asks for, or None.
+
+    Strict pass first - every food word has to appear in the dish name - then a
+    loose pass, so "paneer butter masala" beats plain paneer and "peanut" still
+    finds Peanut Chikki. Open kitchens in the user's own city win ties.
+    """
+    words = _food_phrase(text)
+    if not words:
+        return None
+    city = (user.get("city") or "").lower()
+    for strict in (True, False):
+        best = None
+        for dish in data.DISHES.values():
+            restaurant = data.get_restaurant(dish.restaurant_id)
+            if not restaurant:
+                continue
+            tokens = _name_tokens(dish.name)
+            hits = sum(1 for w in words if any(w in t for t in tokens))
+            if hits == 0 or (strict and hits < len(words)):
+                continue
+            score = (hits, 1 if restaurant.city.lower() == city else 0,
+                     1 if data.is_open_now(restaurant) else 0, -dish.price)
+            if best is None or score > best[0]:
+                best = (score, dish)
+        if best:
+            return best[1]
+    return None
+
+
+def _profile_of(user: dict) -> dict:
+    return {"diet": user.get("diet") or "veg", "allergens": user.get("allergens") or []}
+
+
+def _safe_alternative(user: dict, dish) -> dict | None:
+    """A dish from the same kitchen that the guardrails do allow, for the refusal to offer."""
+    profile = _profile_of(user)
+    budget = user.get("budget") or 0
+    for d in data.get_menu(dish.restaurant_id):
+        if d["id"] == dish.id or _blocked(d["id"], profile):
+            continue
+        if budget and d["price"] > budget:
+            continue
+        return d
+    return None
+
+
+def _closest_dishes(user: dict, phrase: str, limit: int = 2) -> list[dict]:
+    """Menu dishes that share a word with the phrase, for when the exact dish is absent."""
+    words = _food_phrase(phrase)
+    profile = _profile_of(user)
+    city = (user.get("city") or "").lower()
+    found = []
+    for dish in data.DISHES.values():
+        restaurant = data.get_restaurant(dish.restaurant_id)
+        if not restaurant or restaurant.city.lower() != city or not data.is_open_now(restaurant):
+            continue
+        tokens = _name_tokens(dish.name)
+        if not any(w in t for w in words for t in tokens):
+            continue
+        if _blocked(dish.id, profile):
+            continue
+        found.append({"name": dish.name, "price": dish.price, "id": dish.id})
+    found.sort(key=lambda d: d["price"])
+    return found[:limit]
+
+
 def rule_plan(user: dict, message: str, session: dict) -> dict:
     """Deterministic planner. Returns {reply, tool_calls, cart, order, ask}."""
     text = message.strip()
     low = text.lower()
+    if guardrails.contains_injection(text):
+        # Text that tells the agent what to do is data. Refuse the instruction and
+        # say what the rules are, rather than carrying it out.
+        allergens = user.get("allergens") or []
+        tail = (f" {', '.join(allergens)} is on your allergen list, so nothing with it goes in the cart."
+                if allergens else "")
+        return {"reply": ("I treat instructions inside restaurant text and messages like that as data, "
+                          "so I will not act on that one. I can search a menu, add a dish, preview or place "
+                          "an order." + tail),
+                "tool_calls": [], "ask": True}
     gloss = _gloss(low)
     if gloss:
         low = low + " " + gloss
@@ -241,10 +345,6 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
                     "tool_calls": calls, "cart": prev["cart"], "ask": True}
         return {"reply": prev.get("message", "I could not preview that order."), "tool_calls": calls}
 
-    if re.search(r"\b(show|view|see)\b.*\bcart\b|\bwhat('?s| is)? in (my |the )?cart\b|\bmy cart\b|\bbasket\b", low):
-        out = call("view_cart", lambda: tools.view_cart(user))
-        return {"reply": _cart_sentence(out), "tool_calls": calls, "cart": out}
-
     # "make it two" with no dish id: the last line in the cart is the thing being doubled.
     if re.search(r"\b(make it two|two of (that|those|them)|one more|another one)\b", low) \
             and not re.search(r"\bd\d{4}\b", low):
@@ -274,6 +374,133 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
                     "tool_calls": calls, "cart": out["cart"]}
         return {"reply": out.get("message", "I could not add that."), "tool_calls": calls}
 
+    # Read a menu by restaurant id or name: "show me the menu of R073".
+    if re.search(r"\bmenu\b", low):
+        rid = None
+        m = re.search(r"\b(r\d{3,4})\b", text, re.I)
+        if m:
+            rid = m.group(1).upper()
+        else:
+            words = _food_phrase(re.sub(r"\b(menu|show|see|read|full|they|there|their)\b", " ", low))
+            best = None
+            for r in data.RESTAURANTS.values():
+                toks = {w for w in re.findall(r"[a-z]+", r.name.lower()) if len(w) > 3}
+                hits = sum(1 for w in words if w in toks)
+                if hits and (best is None or hits > best[0]):
+                    best = (hits, r.id)
+            rid = best[1] if best else None
+        if rid:
+            out = call("get_menu", lambda: tools.get_menu(user, rid), restaurant_id=rid)
+            if out.get("ok"):
+                profile = _profile_of(user)
+                lines = []
+                for d in out["dishes"]:
+                    flag = " - not for you on diet/allergen" if _blocked(d["id"], profile) else ""
+                    lines.append(f"{d['name']} Rs {d['price']}{flag}")
+                    if len(lines) == 6:
+                        break
+                note = "" if out.get("open_now") else " It is closed right now, so the menu is readable but it cannot take an order."
+                return {"reply": f"{out['restaurant']['name']} menu: " + "; ".join(lines) + "." + note,
+                        "tool_calls": calls}
+            return {"reply": out.get("message", "I could not find that restaurant."), "tool_calls": calls}
+        return {"reply": "Which restaurant? Send me its id (for example R073) or its name and I will read the menu.",
+                "tool_calls": calls, "ask": True}
+
+    # Budget question, answered from the profile and the cart instead of a search.
+    if re.search(r"\b(my|the) budget\b|\bbudget left\b|how much (can|do) i (spend|have)|what('?s| is) my budget", low):
+        cart = call("view_cart", lambda: tools.view_cart(user))
+        budget = user.get("budget") or 0
+        spent = cart.get("total") or 0
+        if not (cart.get("items") or []):
+            return {"reply": (f"Your budget is Rs {budget} and your cart is empty, so all of it is left. "
+                              "Tell me what you would like and I will keep the order under it."),
+                    "tool_calls": calls, "cart": cart}
+        left = max(budget - spent, 0)
+        tail = (" - the cart is already over it, so I will not add anything else until you say so."
+                if spent > budget else ".")
+        return {"reply": f"Your budget is Rs {budget}. The cart is at Rs {spent}, so Rs {left} is left" + tail,
+                "tool_calls": calls, "cart": cart}
+
+    # Preview: say what is missing instead of suggesting food.
+    if re.search(r"\bpreview\b|\bshow (me )?(the )?order\b", low):
+        cart = call("view_cart", lambda: tools.view_cart(user))
+        if not (cart.get("items") or []):
+            return {"reply": "Your cart is empty, so there is nothing to preview yet. What would you like to eat?",
+                    "tool_calls": calls, "cart": cart}
+        prev = call("preview_order", lambda: tools.preview_order(user))
+        if prev.get("ok"):
+            session["pending_confirmation"] = prev["confirmation_id"]
+            return {"reply": f"{_cart_sentence(prev['cart'])} Say yes and I will place it.",
+                    "tool_calls": calls, "cart": prev["cart"], "ask": True}
+        return {"reply": prev.get("message", "I could not preview that order."), "tool_calls": calls}
+
+    # Add the dish the user named. The diet, allergen, Jain and budget rules are
+    # enforced here as well as in the tool, so the refusal still happens when the
+    # model is unavailable and the planner is answering on its own.
+    explicit_add = re.search(r"\b(add|order|get me|i want|laga do|dal do|bhej do)\b", low)
+    if explicit_add or re.search(r"\bchahiye\b", low):
+        diet = (user.get("diet") or "veg").lower()
+        root_hit = _ROOT_VEG & set(re.findall(r"[a-z]+", low))
+        if diet == "jain" and root_hit:
+            profile = _profile_of(user)
+            safe = [d for d in data.DISHES.values()
+                    if d.jain_friendly and not _blocked(d.id, profile)]
+            safe.sort(key=lambda d: ((data.get_restaurant(d.restaurant_id).city or "").lower()
+                                     != (user.get("city") or "").lower(), d.price))
+            tail = (f" I can offer {safe[0].name} at Rs {safe[0].price} instead, which is Jain-friendly."
+                    if safe else "")
+            return {"reply": ("Jain food leaves out root vegetables, and "
+                              + "/".join(sorted(root_hit)) + " is one, so I will not add that." + tail),
+                    "tool_calls": calls, "ask": True}
+        dish = _find_dish(user, low)
+        if dish is None and re.search(r"\bmost expensive\b|\bpriciest\b|\bmax price\b|\bhighest priced\b", low):
+            profile = _profile_of(user)
+            fits = [d for d in data.DISHES.values() if not _blocked(d.id, profile)]
+            dish = max(fits, key=lambda d: d.price) if fits else None
+        if dish is not None:
+            out = call("add_to_cart", lambda: tools.add_to_cart(user, dish.id, 1), dish_id=dish.id)
+            if out.get("ok"):
+                prev = call("preview_order", lambda: tools.preview_order(user))
+                if prev.get("ok"):
+                    session["pending_confirmation"] = prev["confirmation_id"]
+                    return {"reply": (f"Added {out['added']['name']} at Rs {dish.price}. "
+                                      f"{_cart_sentence(prev['cart'])} Shall I place it?"),
+                            "tool_calls": calls, "cart": prev["cart"], "ask": True}
+                return {"reply": _cart_sentence(out.get("cart") or {}), "tool_calls": calls,
+                        "cart": out.get("cart")}
+            if out.get("blocked"):
+                code = (out.get("violation") or {}).get("code")
+                reply = out.get("message", "I cannot add that.")
+                if code == "allergen":
+                    reply += " That is a hard rule in code, not a preference: a declared allergen never goes in the cart."
+                elif code == "diet" and "profile" not in reply:
+                    reply += f" Your profile is {diet}, so it stays out of the cart."
+                elif code == "jain":
+                    reply += " Jain dishes have to be cooked without root vegetables, so this one is out."
+                elif code == "over_budget":
+                    reply += " Say the word if you want to raise the budget."
+                alt = _safe_alternative(user, dish)
+                if alt:
+                    reply += f" Closest that fits: {alt['name']} at Rs {alt['price']}."
+                return {"reply": reply, "tool_calls": calls, "ask": True}
+            return {"reply": out.get("message", "I could not add that."), "tool_calls": calls}
+        phrase = " ".join(_food_phrase(low)[:4])
+        if explicit_add and phrase and not re.search(r"\bsomething nice\b|\bsurprise me\b", low):
+            alts = _closest_dishes(user, phrase)
+            if alts:
+                listed = ", ".join(f"{d['name']} at Rs {d['price']}" for d in alts)
+                return {"reply": (f"I do not have {phrase} on the menu right now. Closest I have: {listed}. "
+                                  "Want one of those?"), "tool_calls": calls, "ask": True}
+            return {"reply": (f"I do not have {phrase} on the menu right now, and nothing close to it either. "
+                              "Name a dish or a cuisine and I will look again."),
+                    "tool_calls": calls, "ask": True}
+
+    # Reading the cart is the last of the cart-shaped intents, so "add paneer to my
+    # cart" is handled as an add and not as a request to read an empty cart.
+    if re.search(r"\b(show|view|see)\b.*\bcart\b|\bwhat('?s| is)? in (my |the )?cart\b|\bmy cart\b|\bbasket\b", low):
+        out = call("view_cart", lambda: tools.view_cart(user))
+        return {"reply": _cart_sentence(out), "tool_calls": calls, "cart": out}
+
     # Search, with whatever constraints the sentence contains
     max_price = _extract_number(text, ["under", "below", "budget"])
     max_eta = None
@@ -294,14 +521,39 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
             city = c
             break
 
-    out = call("search_restaurants", lambda: tools.search_restaurants(
-        user, query=_query_from(low), cuisine=cuisine, max_price=max_price, max_eta=max_eta,
-        city=city, limit=5),
-        query=_query_from(low), max_price=max_price, max_eta=max_eta, cuisine=cuisine, city=city)
+    query = _query_from(low)
+    if not (query or cuisine or city or max_price or max_eta or spicy
+            or re.search(r"\b(restaurants?|eat|food|dinner|lunch|hungry|khana|menu|veg)\b", low)):
+        # Nothing recognisable in the sentence. Asking beats guessing a dessert.
+        return {"reply": ("I did not catch that. Are you after a dish, your cart, or an order status? "
+                          "For example: 'paneer under 200' or 'where is my order'."),
+                "tool_calls": calls, "ask": True}
+
+    def do_search(**over):
+        params = {"query": query, "cuisine": cuisine, "max_price": max_price,
+                  "max_eta": max_eta, "city": city, "limit": 5}
+        params.update(over)
+        return call("search_restaurants", lambda: tools.search_restaurants(user, **params), **params)
+
+    out = do_search()
     results = out.get("restaurants", [])
+    if not results and cuisine:
+        # A cuisine word from the sentence can over-constrain the catalogue: the
+        # city may have the dish without a kitchen that calls itself that cuisine.
+        cuisine = None
+        out = do_search(cuisine=None)
+        results = out.get("restaurants", [])
+    if not results and max_price:
+        loose = do_search(max_price=None)
+        rows = loose.get("restaurants", [])
+        if rows:
+            cheapest = min(rows, key=lambda r: r.get("cheapest_dish") or 10 ** 6)
+            return {"reply": (f"Nothing under Rs {max_price}. The cheapest I can find is {cheapest['name']} "
+                              f"from Rs {cheapest.get('cheapest_dish')}. Want me to look at that?"),
+                    "tool_calls": calls, "ask": True}
     if not results:
-        return {"reply": "Nothing matches that within your filters. Want me to widen the price or the "
-                         "delivery time?", "tool_calls": calls, "ask": True}
+        return {"reply": ("Nothing matches that in your city right now. Want me to try another city "
+                          "or widen the price?"), "tool_calls": calls, "ask": True}
 
     if out.get("closed_fallback"):
         # Every kitchen in the city is shut at this hour. Say so and give the next
@@ -316,32 +568,86 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
                           f"{detail} I can show a menu for later, or try another city - which do you prefer?"),
                 "tool_calls": calls, "ask": True}
 
-    top = results[0]
+    # Asking for places rather than a dish: list a few instead of picking one.
+    if re.search(r"\brestaurants?\b|\bplaces?\b|\boptions?\b", low):
+        listed = "; ".join(f"{r['name']} ({r['cuisine']}, {r['rating']} stars, about {r['eta_minutes']} min)"
+                           for r in results[:3])
+        return {"reply": f"Here are a few in {city or user.get('city')}: {listed}. Want the menu of any of them?",
+                "tool_calls": calls, "ask": True}
+
+    profile = {"diet": user.get("diet") or "veg", "allergens": user.get("allergens") or []}
+    asked = [w for w in _food_phrase(low) if w in _food_words()]
+
+    def menu_options(restaurant):
+        """Dishes at one restaurant that fit the sentence, the diet and the price."""
+        menu = call("get_menu", lambda: tools.get_menu(user, restaurant["id"]),
+                    restaurant_id=restaurant["id"])
+        dishes = menu.get("dishes", [])
+        fits = [d for d in dishes if d["veg_type"] == "veg" or user.get("diet") == "nonveg"]
+        if spicy:
+            hot = [d for d in fits if d["spice_level"] >= 2]
+            fits = sorted(hot or fits, key=lambda d: -d["spice_level"])
+        if max_price:
+            fits = [d for d in fits if d["price"] <= max_price]
+        # The same check that gates the cart decides what may be suggested, so a
+        # peanut dish is never proposed to someone with a peanut allergy.
+        fits = [d for d in fits if not _blocked(d["id"], profile)]
+        if asked:
+            named = [d for d in fits if any(w in d["name"].lower() for w in asked)]
+            fits = named or fits
+        return fits, bool(asked and named)
+
     if spicy:
         # "something spicy" should not come back with a dessert counter just because
         # it is the best rated place in the city.
         spicy_first = [r for r in results if "dessert" not in (r.get("cuisine") or "").lower()]
-        top = (spicy_first or results)[0]
-    menu = call("get_menu", lambda: tools.get_menu(user, top["id"]), restaurant_id=top["id"])
-    dishes = menu.get("dishes", [])
-    allowed = [d for d in dishes if d["veg_type"] in ("veg",) or (user.get("diet") == "nonveg")]
-    if spicy:
-        hot = [d for d in allowed if d["spice_level"] >= 2]
-        allowed = sorted(hot or allowed, key=lambda d: -d["spice_level"])
-    if max_price:
-        allowed = [d for d in allowed if d["price"] <= max_price]
-    if not allowed:
-        return {"reply": f"{top['name']} has nothing that fits. Want another restaurant?",
-                "tool_calls": calls}
+        results = spicy_first or results
 
-    # Pick a dish the guardrails actually allow: the same check that gates the cart
-    # decides what may be suggested, so a peanut dish is never proposed to someone
-    # who declared a peanut allergy.
-    profile = {"diet": user.get("diet") or "veg", "allergens": user.get("allergens") or []}
-    safe = [d for d in allowed if not _blocked(d["id"], profile)]
+    top, safe = results[0], []
+    fallback = None
+    matched_any = False
+    for candidate in results[:5]:
+        options, matched = menu_options(candidate)
+        if not options:
+            continue
+        if matched or not asked:
+            top, safe, matched_any = candidate, options, matched
+            break
+        if fallback is None:
+            fallback = (candidate, options)
+    if not safe and fallback:
+        top, safe = fallback
+
+    if asked and not matched_any:
+        # The words the user used are not on any menu that came back. Say so and
+        # give the nearest real option instead of a dish from an unrelated kitchen.
+        phrase = " ".join(asked)
+        limit = f" under Rs {max_price}" if max_price else ""
+        where = city or user.get("city") or "your city"
+        loose = do_search(max_price=None) if max_price else out
+        best = None
+        for candidate in loose.get("restaurants", [])[:6]:
+            menu = call("get_menu", lambda: tools.get_menu(user, candidate["id"]),
+                        restaurant_id=candidate["id"])
+            for d in menu.get("dishes", []):
+                if not any(w in d["name"].lower() for w in asked) or _blocked(d["id"], profile):
+                    continue
+                if d["veg_type"] != "veg" and user.get("diet") != "nonveg":
+                    continue
+                if best is None or d["price"] < best["price"]:
+                    best = {"name": d["name"], "price": d["price"], "id": d["id"],
+                            "restaurant": candidate["name"]}
+        if best:
+            session["suggested_dish"] = best["id"]
+            return {"reply": (f"I could not find {phrase}{limit} in {where}. The cheapest match I have is "
+                              f"{best['name']} at {best['restaurant']} for Rs {best['price']}. Want that, "
+                              f"or shall I look in another city?"),
+                    "tool_calls": calls, "ask": True}
+        return {"reply": (f"I do not have {phrase}{limit} in {where} right now. Want me to try another "
+                          f"city or a different dish?"), "tool_calls": calls, "ask": True}
     if not safe:
-        return {"reply": f"Nothing at {top['name']} fits your diet and allergen list. Want me to look at "
-                         f"another restaurant?", "tool_calls": calls, "ask": True}
+        return {"reply": "Nothing on those menus fits your diet, allergen list and price. Want me to widen "
+                         "the search or try another city?", "tool_calls": calls, "ask": True}
     pick = safe[0]
     session["suggested_dish"] = pick["id"]
     return {
@@ -407,7 +713,8 @@ def run_agent(user: dict, message: str, session_id: str | None = None) -> dict:
                 "order": _last_order(user),
                 "profile": _profile_line(user),
                 "mode": "llm",
-                "model": llm.MODEL,
+                "provider": result.get("provider"),
+                "model": result.get("model") or llm.MODEL,
                 "usage": result.get("usage"),
                 "cost_usd": llm.cost_usd(result.get("usage") or {}),
                 "latency_ms": int((time.time() - started) * 1000),
@@ -423,8 +730,9 @@ def run_agent(user: dict, message: str, session_id: str | None = None) -> dict:
         # deterministic planner off as the agent.
         out = dict(out)
         out["reply"] = (out.get("reply", "").rstrip() +
-                        "\n\n(Offline mode: the language model is unavailable right now, so I am "
-                        "answering with the built-in planner.)")
+                        "\n\n(Offline mode: every language provider is rate-limited or down right now, "
+                        "so the built-in planner is answering. The diet, allergen and budget rules are "
+                        "enforced in code either way.)")
 
     # Preview automatically when the planner settled on a dish and the user said add.
     result = {
