@@ -218,6 +218,25 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
         out = call("view_cart", lambda: tools.view_cart(user))
         return {"reply": _cart_sentence(out), "tool_calls": calls, "cart": out}
 
+    # "make it two" with no dish id: the last line in the cart is the thing being doubled.
+    if re.search(r"\b(make it two|two of (that|those|them)|one more|another one)\b", low) \
+            and not re.search(r"\bd\d{4}\b", low):
+        cart = tools.view_cart(user)
+        items = cart.get("items") or []
+        if not items:
+            return {"reply": "Your cart is empty - tell me what you would like and I will add it.",
+                    "tool_calls": calls}
+        last = items[-1]
+        if last["qty"] >= 2:
+            return {"reply": f"{last['name']} is already at {last['qty']}.",
+                    "tool_calls": calls, "cart": cart}
+        out = call("add_to_cart", lambda: tools.add_to_cart(user, last["dish_id"], 1))
+        if out.get("ok"):
+            return {"reply": f"Updated: {out['added']['qty']} x {out['added']['name']}. "
+                             f"{_cart_sentence(out['cart'])}",
+                    "tool_calls": calls, "cart": out["cart"]}
+        return {"reply": out.get("message", "I could not update that."), "tool_calls": calls}
+
     # Add a dish by id, or "make it two"
     m = re.search(r"\b(d\d{4})\b", text, re.I)
     if m:
