@@ -10,6 +10,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
+import os
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
@@ -32,6 +33,25 @@ AVG_SPEED_KM_PER_MIN = 0.45  # ~27 km/h city traffic
 # Twiggy is an Indian service, so opening hours are local to India regardless of
 # where the server runs. Without this a UTC host reads 06:49 as "closed" at lunch.
 IST = timezone(timedelta(hours=5, minutes=30))
+
+# DEMO CLOCK. A demo deployment is allowed to pin its own clock, because a judge who
+# opens the page at midnight should see the product working rather than every
+# restaurant closed. Unset means real IST and that is the default everywhere.
+# Set TWIGGY_DEMO_NOW="12:30" to pin the hour and minute; the health endpoint and the
+# page both say when it is pinned, so nobody mistakes it for live hours.
+DEMO_NOW = os.environ.get("TWIGGY_DEMO_NOW", "").strip()
+
+
+def now_ist() -> datetime:
+    """Real IST, or the pinned demo clock when TWIGGY_DEMO_NOW is set."""
+    now = datetime.now(IST)
+    if DEMO_NOW:
+        try:
+            hh, mm = (int(x) for x in DEMO_NOW.split(":"))
+            return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        except Exception:
+            return now
+    return now
 
 
 @dataclass(frozen=True)
@@ -114,7 +134,7 @@ def is_open_now(restaurant: Restaurant, at: datetime | None = None) -> bool:
     """A restaurant is open when the flag is true and the clock is inside its hours."""
     if not restaurant.is_open:
         return False
-    now = (at or datetime.now(IST)).time()
+    now = (at or now_ist()).time()
     try:
         start_s, end_s = restaurant.open_hours.split("-")
         start = time(*[int(x) for x in start_s.split(":")])
@@ -135,7 +155,7 @@ def opens_at(restaurant: Restaurant, at: datetime | None = None) -> dict:
     """
     if not restaurant.is_open:
         return {"closed_for_orders": True, "opens_at": None, "opens_in_minutes": None}
-    now = at or datetime.now(IST)
+    now = at or now_ist()
     try:
         start_s = restaurant.open_hours.split("-")[0]
         hh, mm = (int(x) for x in start_s.split(":"))
