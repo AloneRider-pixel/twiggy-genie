@@ -214,7 +214,34 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
                              f"{o['restaurant']['name']}.", "tool_calls": calls, "order": o}
         return {"reply": out.get("message", "I could not find that order."), "tool_calls": calls}
 
-    if re.search(r"\b(show|view|what'?s in)\b.*\bcart\b|\bcart\b.*\?$", low):
+    # Track / cancel with no order id: answer from the last order rather than searching for food.
+    if re.search(r"\b(track|where('?s| is)? my order|order status|cancel my order)\b", low) and not m:
+        last = _last_order(user)
+        if not last:
+            return {"reply": "You have not placed an order with me yet, so there is nothing to track. "
+                             "Tell me what you would like to eat and I will start one.",
+                    "tool_calls": calls}
+        out = call("track_order", lambda: tools.track_order(user, last["order_id"]))
+        if out.get("ok"):
+            o = out["order"]
+            return {"reply": f"Order {o['order_id']} is {o['status']}, from {o['restaurant']['name']}, "
+                             f"Rs {o['total']}.", "tool_calls": calls, "order": o}
+        return {"reply": out.get("message", "I could not read that order."), "tool_calls": calls}
+
+    # Place with nothing previewed: say what is missing instead of suggesting a dish.
+    if re.search(r"\b(place|confirm|checkout)\b.*\border\b|\border it now\b", low) and not session.get("pending_confirmation"):
+        cart = tools.view_cart(user)
+        if not (cart.get("items") or []):
+            return {"reply": "There is nothing to place yet - your cart is empty. What would you like?",
+                    "tool_calls": calls, "cart": cart}
+        prev = call("preview_order", lambda: tools.preview_order(user))
+        if prev.get("ok"):
+            session["pending_confirmation"] = prev["confirmation_id"]
+            return {"reply": f"{_cart_sentence(prev['cart'])} Say yes and I will place it.",
+                    "tool_calls": calls, "cart": prev["cart"], "ask": True}
+        return {"reply": prev.get("message", "I could not preview that order."), "tool_calls": calls}
+
+    if re.search(r"\b(show|view|see)\b.*\bcart\b|\bwhat('?s| is)? in (my |the )?cart\b|\bmy cart\b|\bbasket\b", low):
         out = call("view_cart", lambda: tools.view_cart(user))
         return {"reply": _cart_sentence(out), "tool_calls": calls, "cart": out}
 
@@ -261,9 +288,16 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
             cuisine = c
             break
 
+    city = None
+    for c in ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"]:
+        if c.lower() in low or c.lower().replace("u", "") in low:
+            city = c
+            break
+
     out = call("search_restaurants", lambda: tools.search_restaurants(
-        user, query=_query_from(low), cuisine=cuisine, max_price=max_price, max_eta=max_eta, limit=5),
-        query=_query_from(low), max_price=max_price, max_eta=max_eta, cuisine=cuisine)
+        user, query=_query_from(low), cuisine=cuisine, max_price=max_price, max_eta=max_eta,
+        city=city, limit=5),
+        query=_query_from(low), max_price=max_price, max_eta=max_eta, cuisine=cuisine, city=city)
     results = out.get("restaurants", [])
     if not results:
         return {"reply": "Nothing matches that within your filters. Want me to widen the price or the "
@@ -384,6 +418,13 @@ def run_agent(user: dict, message: str, session_id: str | None = None) -> dict:
         fallback_reason = None
 
     out = rule_plan(user, message, session)
+    if fallback_reason:
+        # The model was configured and failed, so say so rather than passing the
+        # deterministic planner off as the agent.
+        out = dict(out)
+        out["reply"] = (out.get("reply", "").rstrip() +
+                        "\n\n(Offline mode: the language model is unavailable right now, so I am "
+                        "answering with the built-in planner.)")
 
     # Preview automatically when the planner settled on a dish and the user said add.
     result = {
@@ -394,6 +435,7 @@ def run_agent(user: dict, message: str, session_id: str | None = None) -> dict:
         "order": out.get("order"),
         "profile": _profile_line(user),
         "mode": "rule",
+        "offline": True,
         "latency_ms": int((time.time() - started) * 1000),
     }
     session["history"].append({"role": "user", "content": message})
