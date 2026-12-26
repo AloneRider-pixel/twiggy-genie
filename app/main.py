@@ -132,6 +132,7 @@ class ChatBody(BaseModel):
 @app.get("/api/health")
 def health():
     return {"ok": True, "restaurants": len(data.RESTAURANTS), "dishes": len(data.DISHES),
+            "demo_now": data.DEMO_NOW or None, "clock": "pinned demo clock" if data.DEMO_NOW else "real IST",
             "mcp_tools": ["search_restaurants", "get_menu", "add_to_cart", "view_cart",
                           "preview_order", "place_order", "track_order", "cancel_order"]}
 
