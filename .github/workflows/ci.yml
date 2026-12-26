@@ -1,10 +1,10 @@
 name: CI
 
 # Python 3.10 on purpose: render.yaml pins PYTHON_VERSION 3.10.12, so 3.10 is the
-# interpreter this app actually deploys on. The suite fails on 3.12 in CI (run #1,
-# 26 Dec 2026) while passing 17/17 on 3.10 locally - that is a fact about the code
-# worth fixing, not a reason to leave a red badge. Widen this pin only once 3.12
-# is green.
+# interpreter this app actually deploys on.
+# `python -m pytest`, not `pytest`: the bare console script does not put the repo
+# root on sys.path, so `from app import ...` fails at collection with
+# ModuleNotFoundError: No module named 'app'.
 on:
   push:
     branches: [main]
@@ -28,5 +28,5 @@ jobs:
       - name: Run the suite
         run: |
           set -o pipefail
-          pytest -q | tee /tmp/pytest.log
+          python -m pytest -q | tee /tmp/pytest.log
           grep -Eq '[1-9][0-9]* passed' /tmp/pytest.log || { echo "no tests passed"; exit 1; }
