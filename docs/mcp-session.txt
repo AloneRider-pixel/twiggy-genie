@@ -6,7 +6,7 @@ Server: https://twiggy-vercel.vercel.app/mcp with a per-user bearer minted by
 The bearer token is redacted below; everything else is the client's own output.
 
 eval/token 200 {"token": "<redacted>"
-chat 200 planner= None fallback_reason= RuntimeError: provider 429: {"error":{"message":"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01m07vb7b2ebbtnzfadghvh72q` service tier `on_demand` on tokens per minute (TPM) tools= [None, None]
+chat 200 planner= None fallback_reason= RuntimeError: provider 429: {"error":{"message":"Rate limit reached for model `openai/gpt-oss-120b` in organization `<redacted-org>` service tier `on_demand` on tokens per minute (TPM) tools= [None, None]
 TOOLS: ['search_restaurants', 'get_menu', 'add_to_cart', 'view_cart', 'preview_order', 'place_order', 'track_order', 'cancel_order']
 search: {
   "ok": true,
