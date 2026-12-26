@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 import httpx
@@ -20,7 +21,7 @@ from . import tools
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 API_KEY = os.environ.get("LLM_API_KEY", "")
-MAX_STEPS = 5
+MAX_STEPS = 8
 
 # A free tier is not a guarantee. The chain is tried in order, each provider gets
 # one short retry when it rate-limits, and the deterministic planner answers when
@@ -96,6 +97,12 @@ TOOL_SCHEMAS = [
         "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}},
                        "required": ["order_id"]}}},
 ]
+
+# A clear yes in the user's own message is what unlocks place_order. The model can
+# choose the tool, but it cannot decide that the user agreed: the check is here, in
+# code, and a tool call that ignores it is refused.
+CONFIRM_RE = re.compile(r"\b(yes|yeah|yep|confirm|confirmed|place it|order it|go ahead|do it|"
+                        r"ok|okay|sure|haan|theek hai)\b", re.I)
 
 DISPATCH = {
     "search_restaurants": tools.search_restaurants,
@@ -183,6 +190,11 @@ def _run_provider(provider: dict, user: dict, message: str, history: list[dict])
             except json.JSONDecodeError:
                 args = {}
             fn = DISPATCH.get(name)
+            if name == "place_order" and not CONFIRM_RE.search(message):
+                result = {"ok": False, "error": "not_confirmed",
+                          "message": "The user has not said yes yet. Show the cart and the total and ask "
+                                     "before placing anything."}
+                fn = None
             if not fn:
                 result = {"ok": False, "error": "unknown_tool", "message": f"No tool named {name}"}
             else:
@@ -196,7 +208,15 @@ def _run_provider(provider: dict, user: dict, message: str, history: list[dict])
             messages.append({"role": "tool", "tool_call_id": call.get("id", name),
                              "content": json.dumps(_trim(result))})
 
-    return {"reply": "I have not finished that in one go - shall I carry on from the cart?",
+    cart = tools.view_cart(user)
+    if cart.get("items"):
+        lines = ", ".join(f"{i['qty']} x {i['name']} (Rs {i['price']})" for i in cart["items"])
+        reply = (f"I got as far as this: {lines}. Total Rs {cart['total']}, about "
+                 f"{cart.get('eta_minutes')} minutes. Say yes and I will place it, or tell me what to change.")
+    else:
+        reply = ("I could not settle that in one go. Tell me the dish or the restaurant you want and I "
+                 "will take it from there.")
+    return {"reply": reply,
             "tool_calls": trace, "usage": usage, "provider": provider["name"],
             "model": provider["model"], "latency_ms": int((time.time() - started) * 1000)}
 
