@@ -484,6 +484,11 @@ def rule_plan(user: dict, message: str, session: dict) -> dict:
             # "add a paneer dish" is a request for a suggestion, not a decision: offer
             # one and wait, instead of putting it in the cart unasked.
             house = data.get_restaurant(dish.restaurant_id)
+            budget = user.get("budget") or 0
+            if budget and dish.price > budget:
+                return {"reply": (f"The priciest that fits your diet is {dish.name} at Rs {dish.price}, "
+                                  f"which is over your Rs {budget} budget. Want me to find the best under it?"),
+                        "tool_calls": calls, "ask": True}
             session["suggested_dish"] = dish.id
             return {"reply": (f"{dish.name} at {house.name if house else 'the kitchen'} is Rs {dish.price}. "
                               f"Want me to add it?"), "tool_calls": calls,
